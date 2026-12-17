@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import download, extract, ingest, plan as planner, qa, reach, retention, transcribe
+from . import download, energy, extract, ingest, plan as planner, qa, reach, retention, transcribe
 from . import build
 from .build import BuildError, Watermark, build_video, probe
 from .llm import build_client
@@ -264,8 +264,14 @@ def make_video(args: argparse.Namespace, preloaded: Optional[Tuple[Dict[str, Any
             spec, planner.subject_from_spec(spec), regions=regions, max_hashtags=args.max_hashtags
         )
         extras = reach_plan["hashtags"]["extra"]
+    loudness: Optional[List[float]] = None
+    if not segments and info["duration"] > 40:
+        try:
+            loudness = energy.loudness_profile(args.footage) if build.has_audio(args.footage) else None
+        except BuildError as exc:
+            log.warning("loudness not measured, starting the clip at the beginning: %s", exc)
     video_plan = planner.deterministic_plan(
-        spec, result.archetype, segments, info["duration"], args.footage, args.overlays, extras
+        spec, result.archetype, segments, info["duration"], args.footage, args.overlays, extras, loudness
     )
     if llm is not None:
         video_plan = planner.llm_plan(

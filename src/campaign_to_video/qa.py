@@ -127,6 +127,9 @@ def run_checks(
     if spec.no_other_hashtags:
         extra = [h for h in re.findall(r"#\w+", caption) if h.lower() not in {d.lower() for d in spec.disclosure}]
         checks.append(Check("no_other_hashtags", not extra, ", ".join(extra) or "only the disclosure tag"))
+    if spec.caption_all:
+        absent = [n for n in spec.caption_all if n.lower() not in caption.lower()]
+        checks.append(Check("caption_names", not absent, "all named" if not absent else "caption is missing: " + "; ".join(absent)))
     if spec.caption_keywords:
         plain = re.sub(r"@\w[\w.]*", " ", caption).lower()
         found = [k for k in spec.caption_keywords if k.lower() in plain]

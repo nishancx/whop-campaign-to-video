@@ -262,6 +262,26 @@ def _likes_per_thousand(text: str) -> Optional[float]:
     return float(match.group(1)) / 10.0 if match else None
 
 
+def _caption_all(text: str) -> List[str]:
+    """Names the caption must carry, from 'Identify the artist as X and the song as Y in the post or caption'."""
+    match = re.search(
+        r"\bidentify (?:the )?artist as\s+(.+?)\s+and (?:the )?song as\s+(.+?)(?:\s+in (?:the |your )?(?:post|caption)|[.\n]|$)",
+        text,
+        re.I,
+    )
+    if not match:
+        return []
+    return _dedupe([match.group(1).strip(" ,.\"'"), match.group(2).strip(" ,.\"'")])
+
+
+_PLAIN_TASK = re.compile(r"^\s*(?:Disclose|Direct viewers|Submit the|Use only material)\b[^\n]{8,240}$", re.M)
+
+
+def _plain_tasks(text: str) -> List[str]:
+    """Plain sentences that tell the poster to do something a script cannot check."""
+    return _dedupe([m.group(0).strip() for m in _PLAIN_TASK.finditer(text)])[:6]
+
+
 def _footage_key(url: str) -> str:
     """Identify a link by path, keeping only the video id so share parameters do not split it."""
     parsed = urlparse(url)
@@ -376,6 +396,7 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         categories=list(raw.get("categories") or []),
         target_regions=reach.extract_regions(text),
         caption_keywords=_caption_keywords(text),
+        caption_all=_caption_all(text),
         caption_examples=_dedupe(_caption_examples(text) + _example_block_quotes(text))[:6],
         hook_examples=_dedupe(_hook_examples(text) + _example_block_quotes(text))[:6],
         footage_has_text=bool(
@@ -400,7 +421,7 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
                 re.I | re.M,
             )
         ),
-        manual_requirements=manual_requirements,
+        manual_requirements=_dedupe(manual_requirements + _plain_tasks(text))[:15],
         watermark_required=wm_required,
         watermark_file=wm_file,
         watermark_position=wm_position,

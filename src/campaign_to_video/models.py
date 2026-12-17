@@ -43,6 +43,8 @@ class CampaignSpec:
     no_other_hashtags: bool = False  # nothing but the disclosure tag may be a hashtag
     # The caption text (not tags) must mention at least one of these, e.g. the brand or product.
     caption_keywords: List[str] = field(default_factory=list)
+    # The caption must name every one of these, e.g. "identify the artist as X and the song as Y".
+    caption_all: List[str] = field(default_factory=list)
     # Example captions from the brief, used when the footage gives us nothing to say.
     caption_examples: List[str] = field(default_factory=list)
     # The provided clips already carry on-screen text, so extra overlays would clash.

@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from . import energy
 from .llm import LLMClient, LLMError, ask_json, parse_json_object
 from .models import CampaignSpec, Segment, VideoPlan
 
@@ -98,13 +99,22 @@ def ensure_keywords(spec: CampaignSpec, body: str) -> str:
     return f"{body.rstrip()} | {spec.caption_keywords[0]}".strip(" |")
 
 
+def ensure_all(spec: CampaignSpec, body: str) -> str:
+    """Add every name the brief says the caption must carry, when the text does not already hold it."""
+    missing = [name for name in spec.caption_all if name.lower() not in body.lower()]
+    if not missing:
+        return body
+    credit = " - ".join(spec.caption_all) if len(missing) == len(spec.caption_all) else " - ".join(missing)
+    return f"{body.rstrip()}\n{credit}".strip()
+
+
 def build_caption(spec: CampaignSpec, body: str, extras: Optional[List[str]] = None) -> str:
     """Body, required phrases, then disclosure, required hashtags and reach tags, then handles.
 
     `extras` are reach hashtags we add. They go after the tags the brief requires, and they are
     dropped when the brief allows no other hashtags.
     """
-    lines = [body.strip()] if body.strip() else []
+    lines = [ensure_all(spec, body.strip())] if (body.strip() or spec.caption_all) else []
     lines += spec.required_text
     mentions = ["@" + t for t in spec.tags]
     disclosure = spec.disclosure[:1] if spec.disclosure_any else spec.disclosure
@@ -150,7 +160,7 @@ def subject_from_spec(spec: CampaignSpec) -> str:
     after_colon = re.search(r":\s*([A-Z]{3,})\b", spec.name)
     if after_colon:
         return after_colon.group(1)
-    head = re.split(r"[:|\-–—]|\bx\b", spec.name)[0]
+    head = re.split(r"[:|\-–—]|\bx\b", re.sub(r"\([^)]*\)", " ", spec.name))[0]  # "Song (Subtitle) Clips" -> "Song"
     words = [w for w in re.findall(r"[\w'’]+", head) if w.lower() not in _GENERIC_NAME_WORDS]
     if words:
         return " ".join(words[:3]).strip()
@@ -221,8 +231,17 @@ def deterministic_plan(
     footage: Optional[Path] = None,
     overlays: str = "auto",
     extras: Optional[List[str]] = None,
+    loudness: Optional[List[float]] = None,
 ) -> VideoPlan:
     start, end = pick_window(segments, spec.min_len, spec.max_len, duration)
+    loud_note = ""
+    if not segments and loudness and duration > (end - start) * 1.3:
+        # No speech to cut around: start at the loudest stretch, not at a quiet intro.
+        length = end - start
+        start = energy.best_start(loudness, length)
+        end = start + length
+        if start > 0:
+            loud_note = f"no speech: started at the loudest {length:.0f}s, at {start:.0f}s"
     if duration:
         end = min(end, duration)
     text = window_text(segments, start, end)
@@ -231,7 +250,9 @@ def deterministic_plan(
     draw = use_overlays(spec, footage, overlays)
 
     notes: List[str] = []
-    if not segments:
+    if loud_note:
+        notes.append(loud_note)
+    elif not segments:
         notes.append("no usable speech: used the start of the file")
     variants: List[str] = []
     if draw:
@@ -290,9 +311,10 @@ def llm_plan(
     footage: Optional[Path] = None,
     overlays: str = "auto",
     extras: Optional[List[str]] = None,
+    loudness: Optional[List[float]] = None,
 ) -> VideoPlan:
     """One Claude call. Invalid output falls back to the deterministic plan."""
-    base = deterministic_plan(spec, archetype, segments, duration, footage, overlays, extras)
+    base = deterministic_plan(spec, archetype, segments, duration, footage, overlays, extras, loudness)
     transcript = "\n".join(f"[{s.start:.1f}-{s.end:.1f}] {s.text}" for s in segments)[:6000]
     system = (
         "You plan one short vertical video. Reply with one JSON object only. "
