@@ -78,6 +78,16 @@ def run_checks(
     checks.append(Check("banned_words", not hits, ", ".join(hits) or "none"))
     checks.append(Check("caption_length", len(caption) <= MAX_CAPTION, f"{len(caption)} chars"))
 
+    if spec.caption_keywords:
+        plain = re.sub(r"@\w[\w.]*", " ", caption).lower()
+        found = [k for k in spec.caption_keywords if k.lower() in plain]
+        checks.append(
+            Check(
+                "caption_relevance",
+                bool(found),
+                f"mentions {found[0]!r}" if found else "caption names none of: " + ", ".join(spec.caption_keywords),
+            )
+        )
     if spec.hashtags_last and spec.required_hashtags:
         last = caption.strip().split()[-1] if caption.strip() else ""
         checks.append(Check("hashtags_last", last.startswith("#"), f"caption ends with {last!r}"))

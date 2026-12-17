@@ -38,6 +38,8 @@ class CampaignSpec:
     tags: List[str] = field(default_factory=list)
     banned_words: List[str] = field(default_factory=list)
     hashtags_last: bool = False  # caption must end with the required hashtags
+    # The caption text (not tags) must mention at least one of these, e.g. the brand or product.
+    caption_keywords: List[str] = field(default_factory=list)
     # content rules
     no_ai_voice: bool = False
     english_only: bool = False

@@ -78,6 +78,21 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(lines[1], "Watch Example Show")
         self.assertEqual(lines[2], "#Ad #ExampleShow @exampleshow")
 
+    def test_caption_keyword_added_when_missing(self):
+        s = spec(caption_keywords=["Boxabl", "Casita"])
+        self.assertEqual(plan.ensure_keywords(s, "Big moment"), "Big moment | Boxabl")
+        self.assertEqual(plan.ensure_keywords(s, "Inside the Casita"), "Inside the Casita")
+        # an @handle alone does not satisfy the rule
+        self.assertEqual(plan.ensure_keywords(s, "Look @boxabl"), "Look @boxabl | Boxabl")
+        self.assertEqual(plan.ensure_keywords(spec(), "Big moment"), "Big moment")
+
+    def test_plan_caption_passes_relevance_check(self):
+        s = spec(caption_keywords=["Boxabl"])
+        p = plan.deterministic_plan(s, "official_clip", SEGMENTS, 40)
+        info = {"width": 1080, "height": 1920, "duration": p.end - p.start}
+        checks = {c.name: c for c in qa.run_checks(s, p, info)}
+        self.assertTrue(checks["caption_relevance"].ok)
+
     def test_hashtags_last_puts_mentions_before_tags(self):
         caption = plan.build_caption(spec(hashtags_last=True), "A line")
         self.assertEqual(caption.split("\n")[-1], "#Ad #ExampleShow")
@@ -146,6 +161,12 @@ class QATests(unittest.TestCase):
         self.assertEqual(len(items), 4)
         self.assertTrue(any("approved footage folder" in i for i in items))
         self.assertIn("manual_review", qa.summarise([], s))
+
+    def test_caption_relevance_fails_on_tag_only(self):
+        s = spec(caption_keywords=["Boxabl"], required_text=[], required_hashtags=[], disclosure=[], tags=["boxabl"])
+        p = self.good_plan()
+        p.caption = "Big moment\n@boxabl"
+        self.assertIn("caption_relevance", self.names_failed(p, {"width": 1080, "height": 1920, "duration": 20}, s))
 
     def test_banned_hashtag_is_caught(self):
         s = spec(banned_words=["#Ad"])

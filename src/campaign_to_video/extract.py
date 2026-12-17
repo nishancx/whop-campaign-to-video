@@ -29,7 +29,7 @@ FORMAT_MAP = (
     ("logo", "logo"),
 )
 STOPWORDS = {"the", "and", "to", "of", "a", "in", "is", "for", "you", "your", "with", "on", "are"}
-LLM_LIST_KEYS = ("required_text", "required_hashtags", "disclosure", "tags", "banned_words", "hook_rules")
+LLM_LIST_KEYS = ("caption_keywords", "required_text","required_hashtags", "disclosure", "tags", "banned_words", "hook_rules")
 LLM_VALUE_KEYS = ("min_len", "max_len", "tier1_percent", "engagement_floor", "ai_policy")
 
 
@@ -98,6 +98,23 @@ def _required_mentions(raw: Dict[str, Any], text: str) -> List[str]:
     return _dedupe(found)
 
 
+def _caption_keywords(text: str) -> List[str]:
+    """Brand and product words a caption must mention, from lines like
+    'A caption that mentions Boxabl' and 'relevant to Boxabl - the Casita, foldable homes'."""
+    words: List[str] = []
+    brand = re.search(r"[Cc]aption[^.\n]{0,40}?\bmentions?\s+([A-Z][A-Za-z]+)", text)
+    if brand:
+        words.append(brand.group(1))
+    rel = re.search(r"relevant to\s+([A-Z][A-Za-z]+)\s*[—–-]\s*([^.\n]+)\.", text)
+    if rel:
+        words.append(rel.group(1))
+        for item in rel.group(2).split(","):
+            item = re.sub(r"^(?:and\s+)?(?:the\s+)?", "", item.strip(), flags=re.I)
+            if item and item.lower() not in {"product", "products"}:
+                words.append(item)
+    return _dedupe(words)[:8]
+
+
 def _footage_key(url: str) -> str:
     """Identify a link by path, keeping only the video id so share parameters do not split it."""
     parsed = urlparse(url)
@@ -119,7 +136,7 @@ def _rejection_rules(text: str) -> List[str]:
 def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
     brief_text = "\n".join([raw.get("description") or "", raw.get("guidelines") or ""])
     docs = list((raw.get("docs") or {}).values())
-    text = "\n".join([brief_text] + docs)
+    text = "\n".join([brief_text] + docs).replace("\xa0", " ")
     payout = raw.get("payout") or {}
 
     # A hashtag after "No" or "do not use" is forbidden, not required ("No #Ad").
@@ -203,6 +220,7 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         disclosure=disclosure,
         tags=mentions,
         banned_words=_dedupe(banned + forbidden_tags),
+        caption_keywords=_caption_keywords(text),
         hashtags_last=bool(re.search(r"end (?:every video |your caption |the caption )?with\s+#", text, re.I)),
         no_ai_voice=bool(
             re.search(r"\bno ai[- ](?:voice|voiceover|narration)|ai voiceovers?[^.\n]{0,40}(?:not allowed|banned)", text, re.I)

@@ -244,6 +244,30 @@ class FalsePositiveTests(unittest.TestCase):
         self.assertTrue(spec.rejection_rules[0].startswith("NO STORY"))
 
 
+class CaptionKeywordTests(unittest.TestCase):
+    BOXABL = (
+        "A caption that mentions Boxabl. The description/caption must include something "
+        "relevant to Boxabl — the Casita, foldable homes, the factory, the product. "
+        "Don't post a blank caption."
+    )
+
+    def keywords(self, text):
+        raw = ingest.normalise_campaign(DETAIL)
+        raw["guidelines"] = text
+        return extract.extract_heuristic(raw).caption_keywords
+
+    def test_brand_and_product_words(self):
+        words = self.keywords(self.BOXABL)
+        self.assertEqual(words[0], "Boxabl")
+        self.assertIn("Casita", words)
+        self.assertIn("foldable homes", words)
+        self.assertIn("factory", words)
+        self.assertNotIn("product", words)
+
+    def test_tag_only_rule_gives_no_keywords(self):
+        self.assertEqual(self.keywords("Caption must mention @BOXABL"), [])
+
+
 class ParseJsonTests(unittest.TestCase):
     def test_extracts_object_from_prose(self):
         self.assertEqual(parse_json_object('Sure: {"a": {"b": "}"}} done'), {"a": {"b": "}"}})

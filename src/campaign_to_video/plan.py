@@ -84,6 +84,19 @@ def hook_from_text(text: str, limit: int = 9) -> str:
     return hook + ("…" if len(words) > limit else "")
 
 
+def mentions_keyword(text: str, keywords: List[str]) -> bool:
+    """True when text names a keyword. @handles do not count: the brief wants real words."""
+    plain = re.sub(r"@\w[\w.]*", " ", text).lower()
+    return any(k.lower() in plain for k in keywords)
+
+
+def ensure_keywords(spec: CampaignSpec, body: str) -> str:
+    """Add the brand word to the caption body when the brief requires one and it is missing."""
+    if not spec.caption_keywords or mentions_keyword(body, spec.caption_keywords):
+        return body
+    return f"{body.rstrip()} | {spec.caption_keywords[0]}".strip(" |")
+
+
 def build_caption(spec: CampaignSpec, body: str) -> str:
     """Body, required phrases, then disclosure and hashtags, then tags."""
     lines = [body.strip()] if body.strip() else []
@@ -119,7 +132,7 @@ def deterministic_plan(
         end=round(end, 2),
         hook_text=hook,
         hook_variants=[hook],
-        caption_body=hook,
+        caption_body=ensure_keywords(spec, hook),
         source="deterministic",
     )
     if not segments:
@@ -146,6 +159,7 @@ def llm_plan(
                 "max_len": spec.max_len,
                 "hook_rules": spec.hook_rules,
                 "banned_words": spec.banned_words,
+                "caption_must_mention_one_of": spec.caption_keywords,
             },
             "duration": duration,
             "transcript": transcript,
@@ -175,7 +189,7 @@ def llm_plan(
     if not (bounds_ok and len_ok and hook):
         base.notes.append("LLM window or hook out of bounds, used deterministic plan")
         return base
-    body = str(data.get("caption_body") or hook).strip()
+    body = ensure_keywords(spec, str(data.get("caption_body") or hook).strip())
     plan = VideoPlan(
         archetype=archetype,
         start=round(start, 2),
