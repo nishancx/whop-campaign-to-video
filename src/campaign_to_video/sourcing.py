@@ -61,6 +61,8 @@ BAD_WORDS = (
     "nightcore", "reupload", "re-upload", "cover", "tutorial", "how to", "explained", "ranking", "top 10",
     "full movie", "full episode", "livestream", "live stream", "#shorts", "edit",
 )
+# Promotional cuts are not scenes. They count against a result unless the search asked for them.
+PROMO_WORDS = ("trailer", "teaser", "official promo", "behind the scenes", "interview", "press conference", "featurette", "sneak peek")
 
 # Themes: a pattern on the brief, the scenes to look for, and short on-screen lines that fit it.
 THEMES: List[Dict[str, Any]] = [
@@ -240,6 +242,9 @@ def score(c: Found, used: Optional[set] = None, min_seconds: float = MIN_SECONDS
     if c.height >= 1080 or c.width >= 1080:
         s += 1.0
     s -= 2.0 * sum(1 for bad in BAD_WORDS if bad in title)
+    if qwords and not (qwords & set(_words(c.title + " " + c.snippet))):
+        s -= 3.0  # nothing in common with the search
+    s -= 4.0 * sum(1 for w in PROMO_WORDS if w in title and w not in c.query.lower())
     return s
 
 

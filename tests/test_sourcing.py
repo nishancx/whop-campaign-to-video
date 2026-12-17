@@ -404,6 +404,18 @@ class RealFootageTests(unittest.TestCase):
         self.assertEqual(sourcing.score(marked), -math.inf)
         self.assertGreater(sourcing.score(found()), -math.inf)
 
+    def test_trailers_rank_below_scenes_unless_asked_for(self):
+        scene = found(vid="s", title="Final Goodbye Scene (8/8) | Movieclips")
+        trailer = found(vid="t", title="Final Goodbye | Official Trailer", views=50_000_000)
+        self.assertGreater(sourcing.score(scene), sourcing.score(trailer) + 3)
+        asked = found(vid="t2", title="Final Goodbye | Official Trailer", query="final goodbye trailer")
+        self.assertGreater(sourcing.score(asked), sourcing.score(trailer))
+
+    def test_a_result_sharing_no_words_with_the_search_is_marked_down(self):
+        off = found(vid="o", title="Mission Impossible Reckoning", query="sad crying cinema")
+        on = found(vid="n", title="Sad crying cinema moment", query="sad crying cinema")
+        self.assertGreater(sourcing.score(on), sourcing.score(off) + 3)
+
     def test_official_channels_rank_higher(self):
         plain, official = found(vid="1", channel="Someone"), found(vid="2", channel="Someone")
         official.official = True
@@ -738,9 +750,19 @@ class EndToEndTests(unittest.TestCase):
                 return [record]
 
             out = io.StringIO()
-            with mock.patch.object(sourcing, "find_footage", fake_find), mock.patch.object(auto.transcribe, "model_cached", return_value=False), contextlib.redirect_stdout(out):
+            from campaign_to_video import build as build_module
+
+            real_build, subtitles_given = build_module.build_video, []
+
+            def spy(src, dest, start, end, hook, segments, *rest, **kw):
+                subtitles_given.append(list(segments))
+                return real_build(src, dest, start, end, hook, segments, *rest, **kw)
+
+            with mock.patch.object(sourcing, "find_footage", fake_find), mock.patch.object(auto.transcribe, "model_cached", return_value=False), \
+                    mock.patch.object(cli, "build_video", spy), contextlib.redirect_stdout(out):
                 code = cli.main([str(page), "--cache", str(root / "cache"), "--out", str(root / "out"), "--no-llm", "--layout", "crop", "--retention", "off"])
             self.assertEqual(code, auto.EXIT_OK, out.getvalue())
+            self.assertEqual(subtitles_given, [[]])  # a sound edit gets new audio, so no speech subtitles
             ready = root / "out" / "ready"
             self.assertEqual(len(list(ready.glob("*.mp4"))), 1)
             checklist = next(ready.glob("*.checklist.txt")).read_text()

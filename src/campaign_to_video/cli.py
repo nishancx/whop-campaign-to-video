@@ -303,7 +303,7 @@ def make_video(args: argparse.Namespace, preloaded: Optional[Tuple[Dict[str, Any
     try:
         decided = build_video(
             args.footage, video_path, video_plan.start, video_plan.end, video_plan.hook_text,
-            segments, args.layout, video_plan.overlays, watermark, retention_plan,
+            cut_segments, args.layout, video_plan.overlays, watermark, retention_plan,  # a sound edit gets new audio, so no speech subtitles
         )
         video_plan.retention = decided["retention"]
         video_plan.watermark = decided["watermark"]
