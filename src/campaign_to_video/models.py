@@ -73,6 +73,7 @@ class CampaignSpec:
     needs_app_access: bool = False
     non_english: bool = False
     thin_brief: bool = False
+    brief_restricted: bool = False  # the reference documents and rules were hidden (not logged in)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

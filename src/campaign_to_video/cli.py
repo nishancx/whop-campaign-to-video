@@ -7,7 +7,7 @@ import json
 import logging
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import download, extract, ingest, plan as planner, qa, reach, retention, transcribe
 from . import build
@@ -55,7 +55,38 @@ def _parser() -> argparse.ArgumentParser:
         "--llm-provider", choices=("auto", "qwen", "claude"), default=None,
         help="auto (default, or LLM_PROVIDER) tries Qwen when its key is set, then Claude",
     )
+    mv.add_argument("--flat-out", action="store_true", help=argparse.SUPPRESS)  # write straight into --out
     mv.add_argument("--spec-only", action="store_true", help="stop after extraction and routing")
+
+    au = sub.add_parser("auto", help="one command: campaign URL in, finished video out")
+    au.add_argument("url")
+    au.add_argument("-n", "--count", type=int, default=1, help="how many videos to make, each from a different clip")
+    au.add_argument("--footage-dir", type=Path, help="use the clips in this folder instead of downloading")
+    au.add_argument("--no-download", action="store_true", help="never download; use clips already in the cache folder")
+    au.add_argument("--max-mb", type=int, default=download.DEFAULT_MAX_BYTES // (1024 * 1024), help="size cap per download")
+    au.add_argument("--link-limit", type=int, default=3, help="most brief links to download")
+    au.add_argument("--cache", type=Path, default=Path("cache"))
+    au.add_argument("--out", type=Path, default=Path("out"))
+    au.add_argument("--refresh", action="store_true", help="ignore the cached campaign data")
+    au.add_argument("--partial", action="store_true", help="go on even when the brief's documents are hidden")
+    au.add_argument("--cookie-file", type=Path, help="session cookie file (default ~/.config/campaign-to-video/cookie)")
+    au.add_argument("--no-llm", action="store_true", help="skip the LLM even when an API key is set")
+    au.add_argument("--llm-provider", choices=("auto", "qwen", "claude"), default=None)
+    au.add_argument("--no-transcribe", action="store_true", help="skip speech transcription")
+    au.add_argument("--whisper-model", default=transcribe.DEFAULT_MODEL)
+    au.add_argument("--layout", choices=("auto", "crop", "blur"), default="auto")
+    au.add_argument("--overlays", choices=("auto", "on", "off"), default="auto")
+    au.add_argument("--retention", choices=("auto", "on", "off"), default="auto")
+    au.add_argument("--watermark", type=Path, help="brand logo to keep on screen")
+    au.add_argument("--watermark-position", choices=("auto",) + build.POSITIONS, default="auto")
+    au.add_argument("--watermark-scale", type=float, default=0.14)
+    au.add_argument("--watermark-opacity", type=float, default=1.0)
+    au.add_argument("--regions", help="country codes such as US,UK,CA")
+    au.add_argument("--max-hashtags", type=int, default=None)
+    au.add_argument("--open", action="store_true", help="show the first video in Finder when done")
+
+    lg = sub.add_parser("login", help="save your Content Rewards session so the tool can read full briefs")
+    lg.add_argument("--cookie-file", type=Path, help="where to save it (default ~/.config/campaign-to-video/cookie)")
 
     fp = sub.add_parser("footage", help="list the footage a brief provides; download it only with --yes")
     fp.add_argument("url")
@@ -155,14 +186,18 @@ def make_watermark(args: argparse.Namespace, spec: CampaignSpec) -> Optional[Wat
     return Watermark(path, position, args.watermark_scale, args.watermark_opacity)
 
 
-def make_video(args: argparse.Namespace) -> int:
-    html = args.html.read_text(encoding="utf-8") if args.html else None
-    try:
-        raw = ingest.ingest(args.url, args.cache, html=html)
-    except ingest.IngestError as exc:
-        log.error("ingest failed: %s", exc)
-        return 2
-    spec: CampaignSpec = extract.extract_heuristic(raw)
+def make_video(args: argparse.Namespace, preloaded: Optional[Tuple[Dict[str, Any], CampaignSpec]] = None) -> int:
+    """Run the whole build for one clip. `preloaded` is (raw brief, spec) when the caller already read the brief."""
+    if preloaded is None:
+        html = args.html.read_text(encoding="utf-8") if args.html else None
+        try:
+            raw = ingest.ingest(args.url, args.cache, html=html)
+        except ingest.IngestError as exc:
+            log.error("ingest failed: %s", exc)
+            return 2
+        spec: CampaignSpec = extract.extract_heuristic(raw)
+    else:
+        raw, spec = preloaded
     llm = None
     if args.llm:
         try:
@@ -177,14 +212,19 @@ def make_video(args: argparse.Namespace) -> int:
             )
         else:
             log.info("LLM: %s", llm.describe())
-            spec = extract.llm_fill(spec, raw, llm)
-            if llm.last_provider:
-                log.info("brief gaps filled by %s", llm.last_provider)
-    out_dir = args.out / (spec.campaign_id or "campaign")
+            if preloaded is None:
+                spec = extract.llm_fill(spec, raw, llm)
+                if llm.last_provider:
+                    log.info("brief gaps filled by %s", llm.last_provider)
+    out_dir = args.out if getattr(args, "flat_out", False) else args.out / (spec.campaign_id or "campaign")
     _write(out_dir / "spec.json", json.dumps(spec.to_dict(), indent=2, ensure_ascii=False))
 
     result = route(spec)
     for warning in result.warnings:
+        if preloaded is not None:
+            break  # the caller already showed these once
+        if args.footage and "--footage" in warning:
+            continue  # the footage was supplied
         log.warning("%s", warning)
     if not result.ok or args.spec_only:
         for blocker in result.blockers:
@@ -277,17 +317,31 @@ def make_video(args: argparse.Namespace) -> int:
         if first:
             log.info("reach: extra tags %s; first window %s %s", reach_plan["hashtags"]["extra"] or "none", first["label"], first["slots"][0]["local"])
     _write(out_dir / "qa.json", json.dumps(report, indent=2))
-    print(f"video={video_path} qa_passed={report['passed']}")
+    if not getattr(args, "flat_out", False):
+        print(f"video={video_path} qa_passed={report['passed']}")
     return 0 if report["passed"] else 1
+
+
+COMMANDS = {"auto", "login", "make-video", "footage"}
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # `campaign-to-video <url>` is the same as `campaign-to-video auto <url>`
+    if argv and argv[0] not in COMMANDS and not argv[0].startswith("-"):
+        argv.insert(0, "auto")
     args = _parser().parse_args(argv)
     if args.command == "make-video":
         return make_video(args)
     if args.command == "footage":
         return footage(args)
+    from . import auto  # imported here because auto itself uses this module
+
+    if args.command == "auto":
+        return auto.run_auto(args)
+    if args.command == "login":
+        return auto.run_login(args)
     return 2
 
 

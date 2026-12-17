@@ -407,6 +407,7 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         ),
         non_english=_is_non_english(brief_text),
         thin_brief=len(text.strip()) < 150,
+        brief_restricted=bool(raw.get("restricted")),
     )
 
 

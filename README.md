@@ -15,6 +15,34 @@ Phase 1: official-footage clips and sound edits. Output is files only.
 - **ffmpeg and ffprobe** on the PATH
 - **faster-whisper** 1.2.1 (optional, for `--transcribe`): `pip install "campaign-to-video[transcribe]"`
 
+## Quick start: one command
+
+```bash
+./campaign-to-video login
+```
+
+Run it once. It asks for your Content Rewards session cookie (hidden input) and saves it to a file only you can read. The site hides each campaign's reference documents and most of its rules from visitors who are not logged in, and the tool needs them. To copy the cookie: log in at contentrewards.com, open the developer tools, go to the Network tab, reload, click the first request, and copy the `Cookie` value under Request Headers. The cookie is sent only to contentrewards.com and is never printed or logged.
+
+Then, for every campaign:
+
+```bash
+./campaign-to-video "https://contentrewards.com/c/campaigns/<id>"
+```
+
+The tool reads the brief, stops if it cannot be done safely, downloads the footage the brief provides, picks the best clips, builds the video, checks it against the rules, and puts the results in `out/ready/`:
+
+- `<name>-<id>-1.mp4`: the finished video
+- `<name>-<id>-1.txt`: the caption to paste
+- `<name>-<id>-1.checklist.txt`: failed checks, things to confirm by hand, and a suggested posting time
+
+Useful options: `-n 3` makes three videos from three different clips (a clip is not reused until the others are used). `--watermark logo.png` adds the brand logo when the brief requires one. `--footage-dir folder` uses your own clips and skips downloading. `--no-llm` skips the LLM. `--partial` goes on when the brief's documents are hidden (the video is marked unchecked). `--open` shows the first video in Finder.
+
+Exit codes: 0 made and checked, 1 made but a check failed, 2 could not read the campaign, 3 brief blocked, 4 no usable footage, 5 login needed, 6 nothing made.
+
+What it cannot do: Drive folders and YouTube links need a manual download (put the clips in the folder it prints, then run the same command again). It never posts for you.
+
+The commands below are the individual steps, for when you want control.
+
 ## Usage
 
 ```bash
@@ -30,7 +58,7 @@ PYTHONPATH=src python3 -m campaign_to_video make-video <campaign-url> \
 - **Watermark:** when a brief requires a visible logo or watermark, QA fails until you supply it. Pass `--watermark logo.png` (a PNG with transparency is best). The logo stays on top for the whole clip, including over captions.
 - **Watermark placement:** `--watermark-position auto` (default) uses the corner the brief names, else bottom-left, which keeps clear of the platform's button column. Also `--watermark-scale` (default 0.14 of the width) and `--watermark-opacity`. If the file is not given, the tool looks for the brief's named asset under `cache/footage/<id>/` and `assets/`.
 - **Speech filter:** with `--transcribe`, segments that look like music or noise are dropped. A clip with too little speech is treated as having none, and the hook comes from the brief's example caption instead.
-- **Login pages:** save the campaign page as HTML and pass `--html page.html`.
+- **Saved pages:** save the campaign page as HTML and pass `--html page.html`. The `login` command makes this unnecessary.
 - **Footage:** run `footage <url>` to list the brief's links (dry run, nothing is downloaded). Add `--yes` to download. Files go to `cache/footage/<campaign_id>/`. Then pass one to `--footage`.
 - **Download support:** direct video links, Dropbox files and folders (zip, videos only), single Google Drive files, and YouTube when `yt-dlp` is already on your PATH. Drive folders need a manual download.
 - **Download safety:** HTTPS and a short host allow-list only, a size cap (`--max-mb`, default 1024), `--limit` links per run, ffprobe validation, and no archive extras kept.

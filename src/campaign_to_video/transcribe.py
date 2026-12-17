@@ -6,8 +6,10 @@ The model must already be in the local cache. This step never downloads models.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -24,6 +26,15 @@ Runner = Callable[[Path, str, Optional[str]], Tuple[List[Dict[str, Any]], str]]
 
 class TranscribeError(Exception):
     """Raised when transcription cannot run."""
+
+
+def model_cached(model: str) -> bool:
+    """True when faster-whisper is installed and the model is already on disk. Never downloads."""
+    if importlib.util.find_spec("faster_whisper") is None:
+        return False
+    hub = os.environ.get("HUGGINGFACE_HUB_CACHE") or os.environ.get("HF_HUB_CACHE")
+    root = Path(hub) if hub else Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface") / "hub"
+    return (root / f"models--Systran--faster-whisper-{model}").is_dir()
 
 
 def file_key(path: Path, model: str) -> str:

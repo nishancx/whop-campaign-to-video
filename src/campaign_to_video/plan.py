@@ -245,7 +245,7 @@ def deterministic_plan(
     else:
         hook = ""
         notes.append("footage already has on-screen text: no hook or caption overlays drawn")
-    body = speech_hook or example
+    body = speech_hook or example or descriptive_hooks(spec)[0]  # a caption is never only hashtags
     plan = VideoPlan(
         archetype=archetype,
         start=round(start, 2),

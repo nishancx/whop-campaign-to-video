@@ -100,6 +100,10 @@ def run_checks(
         limit = max(5, required)
         checks.append(Check("hashtag_budget", total <= limit, f"{total} hashtags (limit {limit})"))
 
+    if spec.brief_restricted:
+        checks.append(
+            Check("brief_complete", False, "the brief's reference documents and rules were hidden: log in and run again")
+        )
     ret = plan.retention
     if ret:
         longest = float(ret.get("max_unchanged_seconds", 0.0))
