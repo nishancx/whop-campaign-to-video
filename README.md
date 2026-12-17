@@ -24,7 +24,9 @@ PYTHONPATH=src python3 -m campaign_to_video make-video <campaign-url> \
 
 - **Output:** `out/<campaign_id>/` holds `video.mp4`, `caption.txt`, `plan.json`, `spec.json`, `qa.json`.
 - **Login pages:** save the campaign page as HTML and pass `--html page.html`.
-- **Footage:** download it from the brief links yourself, then pass `--footage`.
+- **Footage:** run `footage <url>` to list the brief's links (dry run, nothing is downloaded). Add `--yes` to download. Files go to `cache/footage/<campaign_id>/`. Then pass one to `--footage`.
+- **Download support:** direct video links, Dropbox files and folders (zip, videos only), single Google Drive files, and YouTube when `yt-dlp` is already on your PATH. Drive folders need a manual download.
+- **Download safety:** HTTPS and a short host allow-list only, a size cap (`--max-mb`, default 1024), `--limit` links per run, ffprobe validation, and no archive extras kept.
 - **Transcript:** pass `--transcript file.json` (Whisper-style JSON with `segments` and optional `words`), or add `--transcribe` to run local faster-whisper on the footage.
 - **Whisper models:** `--whisper-model small` is the default. The model must already be in the local cache. The tool never downloads models. Transcripts are cached under `cache/transcripts/`.
 - **LLM mode:** add `--llm` to fill gaps with Qwen and plan with Claude.

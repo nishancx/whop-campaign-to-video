@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from . import extract, ingest, plan as planner, qa, transcribe
+from . import download, extract, ingest, plan as planner, qa, transcribe
 from .build import BuildError, build_video, probe
 from .llm import claude_client, qwen_client
 from .models import CampaignSpec, Segment
@@ -33,12 +33,60 @@ def _parser() -> argparse.ArgumentParser:
     mv.add_argument("--layout", choices=("crop", "blur"), default="crop")
     mv.add_argument("--llm", action="store_true", help="use Qwen to fill gaps and Claude to plan")
     mv.add_argument("--spec-only", action="store_true", help="stop after extraction and routing")
+
+    fp = sub.add_parser("footage", help="list the footage a brief provides; download it only with --yes")
+    fp.add_argument("url")
+    fp.add_argument("--html", type=Path, help="saved campaign page, for pages that need a login")
+    fp.add_argument("--cache", type=Path, default=Path("cache"))
+    fp.add_argument("--yes", action="store_true", help="download the supported links (default is a dry run)")
+    fp.add_argument("--max-mb", type=int, default=download.DEFAULT_MAX_BYTES // (1024 * 1024), help="size cap per download")
+    fp.add_argument("--limit", type=int, default=3, help="most links to download in one run")
     return p
 
 
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+
+
+def _fmt_size(size: Optional[int]) -> str:
+    return "size unknown" if size is None else f"{size / (1024 * 1024):.1f} MB"
+
+
+def footage(args: argparse.Namespace) -> int:
+    """Show where the brief's footage lives. Download only when --yes is given."""
+    html = args.html.read_text(encoding="utf-8") if args.html else None
+    try:
+        raw = ingest.ingest(args.url, args.cache, html=html)
+    except ingest.IngestError as exc:
+        log.error("ingest failed: %s", exc)
+        return 2
+    spec = extract.extract_heuristic(raw)
+    if not spec.footage_links:
+        log.error("the brief has no footage links; supply your own file with make-video --footage")
+        return 4
+    candidates = download.plan_downloads(spec.footage_links)
+    for i, c in enumerate(candidates, 1):
+        status = "ok " if c.supported else "no "
+        print(f"{i:>2}. [{status}] {c.kind:<14} {_fmt_size(c.size):<13} {c.url[:90]}")
+        if c.note:
+            print(f"      {c.note}")
+    if spec.official_footage_only:
+        print("The brief allows approved footage only. Use these links, not other sources.")
+    todo = [c for c in candidates if c.supported][: max(args.limit, 0)]
+    if not args.yes:
+        print(f"Dry run: nothing downloaded. {len(todo)} link(s) would be fetched with --yes.")
+        return 0
+    dest = args.cache / "footage" / (spec.campaign_id or "campaign")
+    saved: List[Path] = []
+    for cand in todo:
+        try:
+            saved += download.download(cand, dest, args.max_mb * 1024 * 1024)
+        except download.DownloadError as exc:
+            log.error("%s", exc)
+    for path in saved:
+        print(f"saved {path} ({_fmt_size(path.stat().st_size)})")
+    return 0 if saved else 6
 
 
 def make_video(args: argparse.Namespace) -> int:
@@ -68,7 +116,10 @@ def make_video(args: argparse.Namespace) -> int:
         return 0 if args.spec_only else 3
 
     if not args.footage or not args.footage.exists():
-        log.error("supply --footage. Brief footage links: %s", ", ".join(spec.footage_links) or "none found")
+        log.error(
+            "supply --footage. Run `footage <url>` to list or download the brief's footage. Links: %s",
+            ", ".join(spec.footage_links) or "none found",
+        )
         return 4
 
     language = ""
@@ -115,6 +166,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "make-video":
         return make_video(args)
+    if args.command == "footage":
+        return footage(args)
     return 2
 
 
