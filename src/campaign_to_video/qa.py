@@ -94,6 +94,10 @@ def run_checks(
     checks.append(Check("banned_words", not hits, ", ".join(hits) or "none"))
     checks.append(Check("caption_length", len(caption) <= MAX_CAPTION, f"{len(caption)} chars"))
 
+    ret = plan.retention
+    if ret:
+        longest = float(ret.get("max_unchanged_seconds", 0.0))
+        checks.append(Check("picture_changes_every_3s", longest <= 3.0, f"longest unchanged shot {longest:.1f}s"))
     if spec.watermark_required:
         wm = plan.watermark
         if wm:

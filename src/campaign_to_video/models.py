@@ -92,6 +92,7 @@ class VideoPlan:
     layout: str = "auto"  # "auto" | "crop" | "blur"
     overlays: bool = True  # draw our hook and captions; off when the footage already has text
     watermark: Optional[Dict[str, Any]] = None  # file, position, scale, opacity of the logo applied
+    retention: Optional[Dict[str, Any]] = None  # dead-air cuts and zoom changes applied
     source: str = "deterministic"  # "deterministic" | "claude"
     notes: List[str] = field(default_factory=list)
 

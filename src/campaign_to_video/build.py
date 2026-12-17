@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from PIL import Image, ImageDraw, ImageFont
 
 from .models import Segment
+from .retention import Interval, RetentionPlan, zoom_expression
 
 log = logging.getLogger(__name__)
 
@@ -280,6 +281,32 @@ def choose_layout(layout: str, content_w: int, content_h: int) -> str:
     return "crop" if content_h and content_w / content_h <= NARROW_ASPECT else "blur"
 
 
+def has_audio(path: Path) -> bool:
+    """True when the file has an audio stream."""
+    cmd = ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)]
+    try:
+        return bool(subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.strip())
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise BuildError(f"ffprobe failed for {path}: {exc}") from exc
+
+
+def remap_words(words: List[Word], keeps: List[Interval]) -> List[Word]:
+    """Move word times onto the cut timeline. Words that fall inside a cut are dropped."""
+    out: List[Word] = []
+    for w in words:
+        offset = 0.0
+        for ks, ke in keeps:
+            if ks <= w.start <= ke:
+                out.append(Word(offset + (w.start - ks), offset + (min(w.end, ke) - ks), w.text))
+                break
+            offset += ke - ks
+    return out
+
+
+def _select(keeps: List[Interval]) -> str:
+    return "+".join(f"between(t,{s:.3f},{e:.3f})" for s, e in keeps)
+
+
 def ffmpeg_cmd(
     src: Path,
     out: Path,
@@ -289,25 +316,42 @@ def ffmpeg_cmd(
     crop: Optional[Crop] = None,
     overlay: bool = True,
     watermark: Optional[Watermark] = None,
+    keeps: Optional[List[Interval]] = None,
+    zooms: Optional[List[Tuple[float, float, float]]] = None,
+    has_audio_stream: bool = True,
+    out_length: Optional[float] = None,
 ) -> List[str]:
-    """Build the ffmpeg command. Run it with cwd set to the overlay directory."""
-    length = end - start
+    """Build the ffmpeg command. Run it with cwd set to the overlay directory.
+
+    `keeps` are clip-relative intervals to keep (dead-air cuts). `zooms` are output-time zoom steps.
+    `out_length` is the length after cuts; it defaults to the length of the source window.
+    """
+    window = end - start
+    length = out_length if out_length is not None else window
+    trim = f"fps=30,select='{_select(keeps)}',setpts=N/(30*TB)," if keeps else ""
     pre = f"crop={crop[0]}:{crop[1]}:{crop[2]}:{crop[3]}," if crop else ""
     if layout == "blur":
         base = (
-            f"[0:v]{pre}split=2[a][b];[a]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
+            f"[0:v]{trim}{pre}split=2[a][b];[a]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
             f"crop={WIDTH}:{HEIGHT},boxblur=30:5[bg];[b]scale={WIDTH}:-2[fg];"
             "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[base]"
         )
     else:
         base = (
-            f"[0:v]{pre}scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
+            f"[0:v]{trim}{pre}scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
             f"crop={WIDTH}:{HEIGHT},setsar=1[base]"
         )
-    inputs = ["-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", str(src)]
+    inputs = ["-ss", f"{start:.3f}", "-t", f"{window:.3f}", "-i", str(src)]
     parts = [base]
     stage = "base"
     next_input = 1
+    if zooms and any(z > 1.0 for _, _, z in zooms):
+        # Punch-in: scale up per frame, then crop back to the frame size from the centre.
+        parts.append(
+            f"[{stage}]scale=w='trunc({WIDTH}*({zoom_expression(zooms)})/2)*2':h=-2:eval=frame,"
+            f"crop={WIDTH}:{HEIGHT},setsar=1[zoomed]"
+        )
+        stage = "zoomed"
     if overlay:
         inputs += ["-f", "concat", "-safe", "0", "-i", "overlay.txt"]
         parts.append(f"[{next_input}:v]format=rgba,fps=30[ov];[{stage}][ov]overlay=0:0:eof_action=pass[comp]")
@@ -324,10 +368,14 @@ def ffmpeg_cmd(
         )
         stage = "marked"
     parts.append(f"[{stage}]format=yuv420p[v]")
+    audio_map = "0:a?"
+    if keeps and has_audio_stream:
+        parts.append(f"[0:a]aselect='{_select(keeps)}',asetpts=N/SR/TB[a]")
+        audio_map = "[a]"
     graph = ";".join(parts)
     return [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *inputs,
-        "-filter_complex", graph, "-map", "[v]", "-map", "0:a?",
+        "-filter_complex", graph, "-map", "[v]", "-map", audio_map,
         "-t", f"{length:.3f}", "-r", "30",
         "-c:v", "libx264", "-preset", "medium", "-crf", "20",
         "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out),
@@ -344,18 +392,33 @@ def build_video(
     layout: str = "auto",
     overlays: bool = True,
     watermark: Optional[Watermark] = None,
+    retention: Optional[RetentionPlan] = None,
 ) -> Dict[str, Any]:
-    """Render the final MP4. Returns what it decided: layout used and any bars it trimmed."""
+    """Render the final MP4. Returns what it decided: layout, bars trimmed, cuts and zooms."""
     out = out.resolve()
     info = probe(src)
     frame_w, frame_h = int(info["width"]), int(info["height"])
     crop = detect_content_crop(src, start, end - start, frame_w, frame_h)
     content_w, content_h = (crop[0], crop[1]) if crop else (frame_w, frame_h)
     used = choose_layout(layout, content_w, content_h)
+
+    window = end - start
+    keeps_rel: Optional[List[Interval]] = None
+    zooms = None
+    out_len = window
+    if retention and retention.keeps:
+        rel = [(s - start, e - start) for s, e in retention.keeps]
+        whole = len(rel) == 1 and abs(rel[0][0]) < 0.01 and abs(rel[0][1] - window) < 0.01
+        keeps_rel = None if whole else rel
+        out_len = retention.out_duration
+        zooms = retention.zooms or None
+
     work = out.parent / "overlay"
     if overlays:
         words = words_from_segments(segments, start, end)
-        work = write_overlay(work, end - start, hook, caption_events(words)).parent
+        if keeps_rel:
+            words = remap_words(words, keeps_rel)
+        work = write_overlay(work, out_len, hook, caption_events(words)).parent
     else:
         out.parent.mkdir(parents=True, exist_ok=True)
         work = out.parent
@@ -363,7 +426,10 @@ def build_video(
         if not watermark.path.is_file():
             raise BuildError(f"watermark file not found: {watermark.path}")
         watermark = Watermark(watermark.path.resolve(), watermark.position, watermark.scale, watermark.opacity)
-    cmd = ffmpeg_cmd(src.resolve(), out, start, end, used, crop, overlays, watermark)
+    cmd = ffmpeg_cmd(
+        src.resolve(), out, start, end, used, crop, overlays, watermark,
+        keeps_rel, zooms, has_audio(src) if keeps_rel else True, out_len,
+    )
     try:
         subprocess.run(cmd, cwd=str(work), capture_output=True, text=True, check=True)
     except (OSError, subprocess.CalledProcessError) as exc:
@@ -378,4 +444,6 @@ def build_video(
             if watermark
             else None
         ),
+        "retention": retention.to_dict() if retention and (keeps_rel or zooms) else None,
+        "duration": out_len,
     }

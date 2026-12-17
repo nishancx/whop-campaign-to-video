@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from . import download, extract, ingest, plan as planner, qa, transcribe
+from . import download, extract, ingest, plan as planner, qa, retention, transcribe
 from . import build
 from .build import BuildError, Watermark, build_video, probe
 from .llm import claude_client, qwen_client
@@ -35,6 +35,10 @@ def _parser() -> argparse.ArgumentParser:
     mv.add_argument(
         "--overlays", choices=("auto", "on", "off"), default="auto",
         help="our hook and captions; auto turns them off when the footage already has text",
+    )
+    mv.add_argument(
+        "--retention", choices=("auto", "on", "off"), default="auto",
+        help="cut dead air and add punch-in zooms; auto leaves footage that already has on-screen text alone",
     )
     mv.add_argument("--watermark", type=Path, help="brand logo image (PNG with transparency is best) kept on screen")
     mv.add_argument(
@@ -206,6 +210,14 @@ def make_video(args: argparse.Namespace) -> int:
             )
         else:
             log.warning("--llm set but ANTHROPIC_API_KEY is missing; using the deterministic plan")
+    # Sound edits get their audio replaced in the app, so speech gaps mean nothing there: zooms only.
+    cut_segments = [] if result.archetype == "sound_edit" else segments
+    retention_plan = retention.plan_retention(
+        spec, cut_segments, video_plan.start, video_plan.end, args.retention, planner.has_burned_text(spec, args.footage)
+    )
+    for note in retention_plan.notes:
+        log.info("retention: %s", note)
+
     try:
         watermark = make_watermark(args, spec)
     except ValueError as exc:
@@ -216,8 +228,9 @@ def make_video(args: argparse.Namespace) -> int:
     try:
         decided = build_video(
             args.footage, video_path, video_plan.start, video_plan.end, video_plan.hook_text,
-            segments, args.layout, video_plan.overlays, watermark,
+            segments, args.layout, video_plan.overlays, watermark, retention_plan,
         )
+        video_plan.retention = decided["retention"]
         video_plan.watermark = decided["watermark"]
         video_plan.layout = decided["layout"]
         if decided["crop"]:
