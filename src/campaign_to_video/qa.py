@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from .models import CampaignSpec, VideoPlan
@@ -42,6 +43,7 @@ def manual_review(spec: CampaignSpec) -> List[str]:
         items.append(f"Post from an account with {spec.tier1_percent:g}%+ Tier 1 audience")
     if spec.engagement_floor:
         items.append(f"Keep likes visible and engagement at {spec.engagement_floor:g}%+")
+    items += [f"Do: {req}" for req in spec.manual_requirements]
     items += [f"Avoid: {rule}" for rule in spec.rejection_rules]
     return items
 
@@ -52,6 +54,7 @@ def run_checks(
     info: Dict[str, float],
     spoken_text: str = "",
     language: str = "",
+    video_path: Optional[Path] = None,
 ) -> List[Check]:
     checks: List[Check] = []
     duration = info.get("duration", 0.0)
@@ -85,6 +88,12 @@ def run_checks(
     checks.append(Check("banned_words", not hits, ", ".join(hits) or "none"))
     checks.append(Check("caption_length", len(caption) <= MAX_CAPTION, f"{len(caption)} chars"))
 
+    if spec.no_black_bars and video_path is not None and plan.layout != "blur":
+        # A blur fill has no black bars by design. Otherwise look at the output.
+        from .build import detect_content_crop
+
+        bars = detect_content_crop(video_path, 0.0, duration, int(w), int(h))
+        checks.append(Check("no_black_bars", bars is None, "none found" if bars is None else f"content box {bars[0]}x{bars[1]}"))
     if spec.disclosure_own_line and spec.disclosure:
         own = [ln.strip() for ln in caption.splitlines() if ln.strip() in spec.disclosure]
         checks.append(Check("disclosure_own_line", bool(own), "found alone on a line" if own else "not on its own line"))

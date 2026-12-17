@@ -52,6 +52,8 @@ class CampaignSpec:
     english_only: bool = False
     official_footage_only: bool = False
     rejection_rules: List[str] = field(default_factory=list)  # human-review items, not machine-checkable
+    manual_requirements: List[str] = field(default_factory=list)  # things only a person can do or confirm
+    no_black_bars: bool = False  # the brief bans footage with black bars
     # audience
     language: str = "en"
     tier1_percent: Optional[float] = None

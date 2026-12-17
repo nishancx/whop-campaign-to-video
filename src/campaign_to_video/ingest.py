@@ -53,6 +53,35 @@ def flight_text(html: str) -> str:
     return "".join(parts)
 
 
+_CHUNK = re.compile(r"(?:^|\n)([0-9a-f]+):T([0-9a-f]+),")
+_REF = re.compile(r"^\$([0-9a-f]+)$")
+
+
+def text_chunks(flight: str) -> Dict[str, str]:
+    """Long strings are sent as separate rows `<id>:T<hex length>,<text>`. Map id to text.
+
+    The length counts UTF-8 bytes, so cut by bytes, not characters.
+    """
+    chunks: Dict[str, str] = {}
+    for match in _CHUNK.finditer(flight):
+        size = int(match.group(2), 16)
+        body = flight[match.end() : match.end() + size].encode("utf-8")[:size]
+        chunks[match.group(1)] = body.decode("utf-8", "ignore")
+    return chunks
+
+
+def resolve_refs(obj: Any, chunks: Dict[str, str]) -> Any:
+    """Replace "$9f"-style references with the text they point to. Unknown references stay as they are."""
+    if isinstance(obj, str):
+        match = _REF.match(obj)
+        return chunks.get(match.group(1), obj) if match else obj
+    if isinstance(obj, dict):
+        return {k: resolve_refs(v, chunks) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [resolve_refs(v, chunks) for v in obj]
+    return obj
+
+
 def _balanced_end(text: str, start: int) -> int:
     depth = 0
     in_str = False
@@ -100,7 +129,7 @@ def find_campaign(html: str) -> Dict[str, Any]:
         if "detail" in json.dumps(query.get("queryKey", [])):
             data = (query.get("state") or {}).get("data")
             if isinstance(data, dict):
-                return data
+                return resolve_refs(data, text_chunks(flight))
     raise IngestError("campaign detail not found in query cache")
 
 

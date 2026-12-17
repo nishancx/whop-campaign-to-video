@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from .llm import LLMClient, LLMError, parse_json_object
@@ -84,20 +84,69 @@ def _ai_policy(text: str) -> Optional[str]:
 
 
 _OPTIONAL_CONTEXT = re.compile(
-    r"you can add|\boptional\b|for reach|a few more|feel free|\bsuggest|\bideas?\b|\bexamples?\b", re.I
+    r"you can add|\boptional\b|for reach|a few more|feel free|\bsuggest|\bideas?\b|\bexamples?\b|\brecommended\b",
+    re.I,
 )
+_HASHTAG = re.compile(r"#[A-Za-z][A-Za-z0-9_]*")  # must start with a letter: "#1" is a number, not a tag
 
 
 def _required_hashtags(text: str) -> List[str]:
-    """Hashtags in the brief, skipping lines (and the line after) that call them optional."""
+    """Hashtags in the brief. Skips any that sit in an optional or recommended block.
+
+    A line that calls hashtags optional, with none of its own, opens a block. The block lasts for
+    the hashtag lines that follow it.
+    """
     found: List[str] = []
-    skip_next = False
+    in_block = False
     for line in text.splitlines():
-        optional = skip_next or bool(_OPTIONAL_CONTEXT.search(line))
-        skip_next = bool(_OPTIONAL_CONTEXT.search(line)) and not re.search(r"#\w+", line)
-        if not optional:
-            found += re.findall(r"#[A-Za-z0-9_]+", line)
+        has_tag = bool(_HASHTAG.search(line))
+        optional_line = bool(_OPTIONAL_CONTEXT.search(line))
+        if optional_line and not has_tag:
+            in_block = True
+            continue
+        if in_block and has_tag:
+            continue  # inside the optional block
+        in_block = False
+        if not optional_line:
+            found += _HASHTAG.findall(line)
     return _dedupe(found)
+
+
+def _length_range(text: str) -> Optional[Tuple[float, float]]:
+    """A 'min-max seconds' range, ignoring hook timings such as 'first 1-3 seconds'."""
+    for match in re.finditer(r"(\d{1,3})\s*[–\-]\s*(\d{1,3})\s*(?:s\b|sec)", text, re.I):
+        before = text[max(0, match.start() - 25) : match.start()].lower()
+        if any(word in before for word in ("first", "hook", "intro", "open")):
+            continue
+        return float(match.group(1)), float(match.group(2))
+    return None
+
+
+_LIST_LINE = re.compile(r"^\s*(?:\d{1,2}[.)]|[-•*✔☐])\s+(.{8,260})$")
+_NEGATIVE = re.compile(r"\b(?:no|not|never|rejected?|rejection|removed|don'?t|do not|must not|without)\b", re.I)
+_MANUAL = re.compile(r"\bmust\b|at least|watermark|read the|\bsend\b|post from|analytics", re.I)
+_STRONG_MANUAL = re.compile(r"watermark|at least \d+ days|read the|\bsend\b[^.]{0,30}analytics|post from", re.I)
+_HANDLED = re.compile(r"#\w|@\w|seconds|audience|hashtag|[“\"”]", re.I)  # already checked, or quoted example text
+
+
+def _list_rules(text: str) -> Tuple[List[str], List[str]]:
+    """Numbered or bulleted rule lines. Returns (rejection rules, manual requirements)."""
+    rejections: List[str] = []
+    manual: List[str] = []
+    for line in text.splitlines():
+        match = _LIST_LINE.match(line)
+        if not match:
+            continue
+        item = match.group(1).strip()
+        if _HANDLED.search(item) and not _NEGATIVE.search(item):
+            continue
+        if _STRONG_MANUAL.search(item) and not _HANDLED.search(item):
+            manual.append(item)  # a task for a person, even when the sentence also says "never"
+        elif _NEGATIVE.search(item):
+            rejections.append(item)
+        elif _MANUAL.search(item):
+            manual.append(item)
+    return _dedupe(rejections)[:25], _dedupe(manual)[:15]
 
 
 def _required_mentions(raw: Dict[str, Any], text: str) -> List[str]:
@@ -183,9 +232,9 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
     mentions = _required_mentions(raw, text)
 
     min_len = max_len = None
-    rng = re.search(r"(\d{1,3})\s*[–\-]\s*(\d{1,3})\s*(?:s\b|sec)", text, re.I)
+    rng = _length_range(text)
     if rng:
-        min_len, max_len = float(rng.group(1)), float(rng.group(2))
+        min_len, max_len = rng
     exact = _first_float([r"exactly\s+(\d{1,3})\s*s\b"], text)
     if exact:
         min_len = max_len = exact
@@ -208,7 +257,8 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         if say:
             required_text.append(say.group(1).strip())
 
-    rejection_rules = _rejection_rules(text)
+    list_rejections, manual_requirements = _list_rules(text)
+    rejection_rules = _dedupe(_rejection_rules(text) + list_rejections)[:30]
 
     banned: List[str] = []
     match = re.search(r"banned words[^:\n]*:\s*([^\n]+)", text, re.I)
@@ -247,7 +297,9 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         max_len=max_len,
         footage_links=_dedupe(links)[:20],
         ai_policy=_ai_policy(text),
-        sound_required=bool(re.search(r"official (?:sound|audio)", text, re.I))
+        sound_required=bool(
+            re.search(r"official (?:sound|audio)|campaign sounds?|use one of the[^.\n]{0,20}sounds?|use the (?:provided|campaign) sound", text, re.I)
+        )
         and not re.search(r"no official audio", text, re.I),
         required_text=_dedupe(required_text),
         required_hashtags=required,
@@ -271,8 +323,15 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         no_other_hashtags=bool(re.search(r"no other hashtags", text, re.I)),
         hashtags_last=bool(re.search(r"end (?:every video |your caption |the caption )?with\s+#", text, re.I)),
         no_ai_voice=bool(
-            re.search(r"\bno ai[- ](?:voice|voiceover|narration)|ai voiceovers?[^.\n]{0,40}(?:not allowed|banned)", text, re.I)
+            re.search(
+                r"\bno ai[- ](?:voice|voiceover|narration)|ai voiceovers?[^.\n]{0,40}(?:not allowed|banned)"
+                r"|^\s*(?:[-•*]\s*)?ai (?:voice|narration|voiceovers?)\b",
+                text,
+                re.I | re.M,
+            )
         ),
+        manual_requirements=manual_requirements,
+        no_black_bars=bool(re.search(r"\bno [^.\n]{0,30}black bars|black bars? (?:are|is) not allowed|without black bars", text, re.I)),
         english_only=bool(
             re.search(r"english (?:content )?only|only[^.\n]{0,20}in english|(?:post|posts|posted) in english|^language:\s*english", text, re.I | re.M)
         ),

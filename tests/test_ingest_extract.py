@@ -103,6 +103,41 @@ class IngestTests(unittest.TestCase):
         self.assertEqual(len(raw["docs"]), 1)
 
 
+class ReferenceResolutionTests(unittest.TestCase):
+    LONG = "Caption must include #Ad\nAt least 12 seconds long\nCafé rule: tag @brand"
+
+    def page(self, guidelines_value):
+        detail = json.loads(json.dumps(DETAIL))
+        detail["configuration"]["content"]["guidelines"] = guidelines_value
+        detail["configuration"]["referenceMaterial"] = []
+        queries = [{"queryKey": ["campaigns", "detail", CAMPAIGN_ID], "state": {"data": detail}}]
+        main = '0:{"state":{"queries":' + json.dumps(queries) + "}}"
+        size = format(len(self.LONG.encode("utf-8")), "x")
+        chunk = f"\n9f:T{size},{self.LONG}\n"
+        return "<script>self.__next_f.push([1," + json.dumps(main + chunk) + "])</script>"
+
+    def test_text_chunks_use_byte_length(self):
+        flight = f"1:T{format(len(self.LONG.encode('utf-8')), 'x')},{self.LONG}\n2:Tx,"
+        chunks = ingest.text_chunks("\n" + flight)
+        self.assertEqual(chunks["1"], self.LONG)  # the accented letter is two bytes long
+
+    def test_reference_in_guidelines_is_resolved(self):
+        data = ingest.find_campaign(self.page("$9f"))
+        self.assertEqual(data["configuration"]["content"]["guidelines"], self.LONG)
+
+    def test_unknown_reference_and_plain_text_are_left_alone(self):
+        data = ingest.find_campaign(self.page("$ab"))
+        self.assertEqual(data["configuration"]["content"]["guidelines"], "$ab")
+        data = ingest.find_campaign(self.page("Price is $9f today"))
+        self.assertEqual(data["configuration"]["content"]["guidelines"], "Price is $9f today")
+
+    def test_resolved_text_feeds_extraction(self):
+        raw = ingest.normalise_campaign(ingest.find_campaign(self.page("$9f")))
+        spec = extract.extract_heuristic(raw)
+        self.assertEqual(spec.min_len, 12.0)
+        self.assertIn("#Ad", spec.disclosure)
+
+
 class ExtractTests(unittest.TestCase):
     def setUp(self):
         self.raw = ingest.normalise_campaign(DETAIL)

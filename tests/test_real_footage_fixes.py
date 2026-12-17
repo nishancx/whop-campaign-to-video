@@ -123,6 +123,63 @@ class BurnedTextTests(unittest.TestCase):
         self.assertFalse(checks["hook_text_in_first_3s"].ok)
 
 
+class BriefParsingTests(unittest.TestCase):
+    def spec(self, text):
+        return spec_from(text)
+
+    def test_hook_timing_is_not_a_video_length(self):
+        spec = self.spec("Strong Hook (First 1-3 Seconds)\nClips must be 8-60s long.")
+        self.assertEqual((spec.min_len, spec.max_len), (8.0, 60.0))
+        self.assertEqual(self.spec("Hook in the first 1-3 seconds").min_len, None)
+
+    def test_numbers_are_not_hashtags(self):
+        spec = self.spec("Additional Content #1 and #2\nCaption must include #RealTag")
+        self.assertEqual(spec.required_hashtags, ["#RealTag"])
+
+    def test_recommended_hashtag_block_is_optional(self):
+        text = "Hashtags\nUse relevant hashtags only.\nRecommended Hashtags\n#Mindset\n#Business\n#Success\nAvoid spam hashtags.\nCaption must include #Required"
+        self.assertEqual(self.spec(text).required_hashtags, ["#Required"])
+
+    def test_use_these_hashtags_stay_required(self):
+        spec = self.spec("Hashtags\nUse these: #fantasygame #coopgame\nUse the campaign hashtags.")
+        self.assertEqual(spec.required_hashtags, ["#fantasygame", "#coopgame"])
+
+    def test_numbered_rules_split_into_avoid_and_do(self):
+        text = (
+            "5. The icon watermark (logo.png) must be visible for the entire clip, never covering the ball.\n"
+            "7. Post from an established account at least 30 days old.\n"
+            "10. No AI voiceovers, AI-generated players, or AI-generated footage.\n"
+            "14. Read the Clipper Guide PDF before your first post.\n"
+            "3. Reposting another clipper's edit is an immediate rejection.\n"
+            "6. Tag the official account in the caption: @official on TikTok.\n"
+            'send this to the friend who always asks "what do we play"\n'
+        )
+        spec = self.spec(text)
+        self.assertTrue(any("watermark" in m for m in spec.manual_requirements))
+        self.assertTrue(any("30 days" in m for m in spec.manual_requirements))
+        self.assertTrue(any("Clipper Guide" in m for m in spec.manual_requirements))
+        self.assertTrue(any("AI voiceovers" in r for r in spec.rejection_rules))
+        self.assertTrue(any("Reposting" in r for r in spec.rejection_rules))
+        self.assertFalse(any("@official" in m for m in spec.manual_requirements))  # handled elsewhere
+        self.assertFalse(any("friend" in m for m in spec.manual_requirements))  # quoted example text
+        self.assertTrue(spec.no_ai_voice)
+
+    def test_campaign_sound_wording(self):
+        self.assertTrue(self.spec("Use one of the campaign sounds from this doc.").sound_required)
+        self.assertFalse(self.spec("No official audio to tag.").sound_required)
+
+    def test_ai_voice_in_a_not_allowed_list(self):
+        self.assertTrue(self.spec("You won't be paid if:\nAI voice, AI narration or a cloned voice.").no_ai_voice)
+
+    def test_black_bar_ban_detected(self):
+        self.assertTrue(self.spec("No horizontal footage with black bars. Crop or re-frame.").no_black_bars)
+        self.assertFalse(self.spec("Nice clip").no_black_bars)
+
+    def test_manual_review_lists_do_items(self):
+        spec = self.spec("5. The watermark must be visible for the entire clip.")
+        self.assertTrue(any(i.startswith("Do: ") and "watermark" in i for i in qa.manual_review(spec)))
+
+
 class LayoutTests(unittest.TestCase):
     def test_parse_cropdetect_takes_last(self):
         out = "x crop=1080:1346:0:286\ny crop=1080:1350:0:284\n"
@@ -196,6 +253,29 @@ class BarCropTests(unittest.TestCase):
             top = [sum(img.getpixel((x, 20))) / 3 for x in range(0, 1080, 90)]
             self.assertGreater(sum(top) / len(top), 25)
             self.assertFalse((out.parent / "overlay").exists())  # no overlay assets when overlays are off
+
+    def test_qa_flags_black_bars_in_a_crop_layout_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            barred, clean = tmp_path / "barred.mp4", tmp_path / "clean.mp4"
+            make_barred_video(barred)
+            subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=1080x1920:rate=15:duration=2",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clean)],
+                check=True,
+            )
+            spec = CampaignSpec(no_black_bars=True)
+            info = {"width": 1080, "height": 1920, "duration": 2.0}
+
+            def result(path, layout):
+                p = VideoPlan(hook_text="Hook", layout=layout)
+                return {c.name: c for c in qa.run_checks(spec, p, info, video_path=path)}.get("no_black_bars")
+
+            self.assertFalse(result(barred, "crop").ok)
+            self.assertTrue(result(clean, "crop").ok)
+            self.assertIsNone(result(barred, "blur"))  # blur fill has no bars by design; not checked
+            no_rule = {c.name for c in qa.run_checks(CampaignSpec(), VideoPlan(hook_text="H", layout="crop"), info, video_path=barred)}
+            self.assertNotIn("no_black_bars", no_rule)
 
     def test_overlays_still_work_after_crop(self):
         with tempfile.TemporaryDirectory() as tmp:
