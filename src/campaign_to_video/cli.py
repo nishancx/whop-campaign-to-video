@@ -12,7 +12,7 @@ from typing import List, Optional
 from . import download, extract, ingest, plan as planner, qa, reach, retention, transcribe
 from . import build
 from .build import BuildError, Watermark, build_video, probe
-from .llm import claude_client, qwen_client
+from .llm import build_client
 from .models import CampaignSpec, Segment
 from .route import route
 
@@ -50,7 +50,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     mv.add_argument("--watermark-scale", type=float, default=0.14, help="logo width as a share of the frame width")
     mv.add_argument("--watermark-opacity", type=float, default=1.0)
-    mv.add_argument("--llm", action="store_true", help="use Qwen to fill gaps and Claude to plan")
+    mv.add_argument("--llm", action="store_true", help="use an LLM for gaps in the brief and for the plan")
+    mv.add_argument(
+        "--llm-provider", choices=("auto", "qwen", "claude"), default=None,
+        help="auto (default, or LLM_PROVIDER) tries Qwen when its key is set, then Claude",
+    )
     mv.add_argument("--spec-only", action="store_true", help="stop after extraction and routing")
 
     fp = sub.add_parser("footage", help="list the footage a brief provides; download it only with --yes")
@@ -159,12 +163,23 @@ def make_video(args: argparse.Namespace) -> int:
         log.error("ingest failed: %s", exc)
         return 2
     spec: CampaignSpec = extract.extract_heuristic(raw)
+    llm = None
     if args.llm:
-        client = qwen_client()
-        if client:
-            spec = extract.llm_fill(spec, raw, client)
+        try:
+            llm = build_client(args.llm_provider)
+        except ValueError as exc:
+            log.error("%s", exc)
+            return 2
+        if llm is None:
+            log.warning(
+                "--llm set but no API key found. Set QWEN_API_KEY (or DASHSCOPE_API_KEY) for Qwen, "
+                "or ANTHROPIC_API_KEY for Claude. Using the rule-based steps only"
+            )
         else:
-            log.warning("--llm set but QWEN_BASE_URL and QWEN_MODEL are missing; skipping Qwen")
+            log.info("LLM: %s", llm.describe())
+            spec = extract.llm_fill(spec, raw, llm)
+            if llm.last_provider:
+                log.info("brief gaps filled by %s", llm.last_provider)
     out_dir = args.out / (spec.campaign_id or "campaign")
     _write(out_dir / "spec.json", json.dumps(spec.to_dict(), indent=2, ensure_ascii=False))
 
@@ -213,14 +228,14 @@ def make_video(args: argparse.Namespace) -> int:
     video_plan = planner.deterministic_plan(
         spec, result.archetype, segments, info["duration"], args.footage, args.overlays, extras
     )
-    if args.llm:
-        claude = claude_client()
-        if claude:
-            video_plan = planner.llm_plan(
-                spec, result.archetype, segments, info["duration"], claude, args.footage, args.overlays, extras
-            )
+    if llm is not None:
+        video_plan = planner.llm_plan(
+            spec, result.archetype, segments, info["duration"], llm, args.footage, args.overlays, extras
+        )
+        if video_plan.source == "llm":
+            log.info("plan written by %s", video_plan.llm_provider)
         else:
-            log.warning("--llm set but ANTHROPIC_API_KEY is missing; using the deterministic plan")
+            log.warning("no LLM answer was usable; using the rule-based plan")
     # Sound edits get their audio replaced in the app, so speech gaps mean nothing there: zooms only.
     cut_segments = [] if result.archetype == "sound_edit" else segments
     retention_plan = retention.plan_retention(

@@ -10,7 +10,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
-from .llm import LLMClient, LLMError, parse_json_object
+from .llm import LLMClient, LLMError, ask_json, parse_json_object
 from . import reach
 from .models import CampaignSpec
 
@@ -425,7 +425,7 @@ def llm_fill(spec: CampaignSpec, raw: Dict[str, Any], client: LLMClient) -> Camp
         'engagement_floor (percent), ai_policy ("banned"|"allowed"|"required"|null).\n\nBRIEF:\n' + text
     )
     try:
-        data = parse_json_object(client(system, user))
+        data = parse_json_object(ask_json(client, system, user))
     except LLMError as exc:
         log.warning("LLM extraction failed, keeping heuristic result: %s", exc)
         return spec

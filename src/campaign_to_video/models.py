@@ -98,7 +98,8 @@ class VideoPlan:
     watermark: Optional[Dict[str, Any]] = None  # file, position, scale, opacity of the logo applied
     retention: Optional[Dict[str, Any]] = None  # dead-air cuts and zoom changes applied
     extra_hashtags: List[str] = field(default_factory=list)  # reach tags we added after the required ones
-    source: str = "deterministic"  # "deterministic" | "claude"
+    source: str = "deterministic"  # "deterministic" | "llm"
+    llm_provider: str = ""  # which provider wrote the plan: "qwen" or "claude"
     notes: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:

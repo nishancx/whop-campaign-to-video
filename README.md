@@ -36,13 +36,16 @@ PYTHONPATH=src python3 -m campaign_to_video make-video <campaign-url> \
 - **Download safety:** HTTPS and a short host allow-list only, a size cap (`--max-mb`, default 1024), `--limit` links per run, ffprobe validation, and no archive extras kept.
 - **Transcript:** pass `--transcript file.json` (Whisper-style JSON with `segments` and optional `words`), or add `--transcribe` to run local faster-whisper on the footage.
 - **Whisper models:** `--whisper-model small` is the default. The model must already be in the local cache. The tool never downloads models. Transcripts are cached under `cache/transcripts/`.
-- **LLM mode:** add `--llm` to fill gaps with Qwen and plan with Claude.
+- **LLM mode:** add `--llm` to fill gaps in the brief and write the plan. It uses **Qwen when its key is set, and falls back to Claude**. It also falls back when Qwen fails, answers without JSON, or gives a window or hook the brief cannot use. If no key is set, or every provider fails, the tool uses its rule-based steps and still makes the video.
+- **LLM provider:** `--llm-provider auto` (default, or the `LLM_PROVIDER` variable) tries Qwen then Claude. Use `qwen` or `claude` to use only one. `plan.json` records which provider wrote the plan (`llm_provider`).
 - **Check only:** add `--spec-only` to stop after extraction and routing.
 
 Environment variables for `--llm`:
 
-- `QWEN_BASE_URL`, `QWEN_MODEL`, `QWEN_API_KEY` (OpenAI-compatible endpoint)
-- `ANTHROPIC_API_KEY`, optional `CLAUDE_MODEL`
+- `QWEN_API_KEY` (or `DASHSCOPE_API_KEY`) turns Qwen on. Defaults: the international DashScope endpoint and the `qwen-plus` model.
+- `QWEN_BASE_URL` and `QWEN_MODEL` change those defaults, for example for a key from the China region. `QWEN_BASE_URL` alone also works for a local endpoint that needs no key.
+- `ANTHROPIC_API_KEY` turns Claude on. `CLAUDE_MODEL` is optional (default `claude-sonnet-5-5`).
+- Keys are read from the environment only. They are never written to files or logs.
 
 ## Tests
 

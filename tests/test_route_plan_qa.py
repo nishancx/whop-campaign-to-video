@@ -129,7 +129,7 @@ class PlanTests(unittest.TestCase):
     def test_llm_plan_valid_and_fallback(self):
         good = lambda s, u: '{"start": 6, "end": 28, "hook_text": "He lost 5 million", "hook_variants": ["a","b"], "caption_body": "Wild."}'  # noqa: E731
         p = plan.llm_plan(spec(), "official_clip", SEGMENTS, 40, good)
-        self.assertEqual(p.source, "claude")
+        self.assertEqual(p.source, "llm")
         self.assertIn("Watch Example Show", p.caption)
 
         bad_len = lambda s, u: '{"start": 0, "end": 5, "hook_text": "x"}'  # noqa: E731

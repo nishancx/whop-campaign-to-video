@@ -6,9 +6,9 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
-from .llm import LLMClient, LLMError, parse_json_object
+from .llm import LLMClient, LLMError, ask_json, parse_json_object
 from .models import CampaignSpec, Segment, VideoPlan
 
 log = logging.getLogger(__name__)
@@ -262,6 +262,25 @@ def deterministic_plan(
     return plan
 
 
+def _plan_data(text: str, spec: CampaignSpec, duration: float) -> Dict[str, Any]:
+    """Parse and validate a plan answer. Raises LLMError when the window or hook cannot be used."""
+    data = parse_json_object(text)
+    try:
+        start = float(data["start"])
+        end = float(data["end"])
+        hook = str(data["hook_text"]).strip()
+    except (KeyError, TypeError, ValueError) as exc:
+        raise LLMError(f"plan answer is missing a field or has a bad value: {exc}") from exc
+    length = end - start
+    bounds_ok = 0 <= start < end and (not duration or end <= duration + 0.5)
+    len_ok = (spec.min_len is None or length >= spec.min_len - 0.5) and (
+        spec.max_len is None or length <= spec.max_len + 0.5
+    )
+    if not (bounds_ok and len_ok and hook):
+        raise LLMError("plan window or hook is out of bounds")
+    return data
+
+
 def llm_plan(
     spec: CampaignSpec,
     archetype: str,
@@ -300,23 +319,16 @@ def llm_plan(
             },
         }
     )
+    def check(text: str) -> None:
+        _plan_data(text, spec, duration)  # a provider whose window or hook is unusable is skipped
+
     try:
-        data = parse_json_object(client(system, user))
-        start = float(data["start"])
-        end = float(data["end"])
-        hook = str(data["hook_text"]).strip()
-    except (LLMError, KeyError, TypeError, ValueError) as exc:
+        data = _plan_data(ask_json(client, system, user, check), spec, duration)
+    except LLMError as exc:
         base.notes.append(f"LLM plan rejected, used deterministic plan: {exc}")
         log.warning("LLM plan rejected: %s", exc)
         return base
-    length = end - start
-    bounds_ok = 0 <= start < end and (not duration or end <= duration + 0.5)
-    len_ok = (spec.min_len is None or length >= spec.min_len - 0.5) and (
-        spec.max_len is None or length <= spec.max_len + 0.5
-    )
-    if not (bounds_ok and len_ok and hook):
-        base.notes.append("LLM window or hook out of bounds, used deterministic plan")
-        return base
+    start, end, hook = float(data["start"]), float(data["end"]), str(data["hook_text"]).strip()
     body = ensure_keywords(spec, str(data.get("caption_body") or hook).strip())
     plan = VideoPlan(
         archetype=archetype,
@@ -326,7 +338,8 @@ def llm_plan(
         hook_variants=[str(v) for v in (data.get("hook_variants") or [])][:3],
         caption_body=body,
         overlays=base.overlays,
-        source="claude",
+        source="llm",
+        llm_provider=str(getattr(client, "last_provider", "") or ""),
         notes=[n for n in base.notes if "on-screen text" in n],
     )
     if not plan.overlays:

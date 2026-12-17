@@ -7,11 +7,16 @@ import logging
 import os
 import urllib.error
 import urllib.request
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
 LLMClient = Callable[[str, str], str]  # (system, user) -> text
+Check = Callable[[str], Any]  # raises LLMError when a model answer is not acceptable
+
+QWEN_DEFAULT_BASE = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+QWEN_DEFAULT_MODEL = "qwen-plus"
+PROVIDERS = ("auto", "qwen", "claude")
 
 
 class LLMError(Exception):
@@ -32,12 +37,19 @@ def _post_json(url: str, headers: Dict[str, str], payload: Dict[str, Any], timeo
 
 
 def qwen_client() -> Optional[LLMClient]:
-    """OpenAI-compatible chat endpoint. Needs QWEN_BASE_URL, QWEN_API_KEY, QWEN_MODEL."""
-    base = os.environ.get("QWEN_BASE_URL")
-    key = os.environ.get("QWEN_API_KEY")
-    model = os.environ.get("QWEN_MODEL")
-    if not (base and model):
+    """Qwen through an OpenAI-compatible chat endpoint.
+
+    Available when QWEN_API_KEY (or DASHSCOPE_API_KEY) is set. QWEN_BASE_URL alone also counts,
+    for a local endpoint that needs no key. Defaults: the international DashScope endpoint and
+    the qwen-plus model. Set QWEN_BASE_URL or QWEN_MODEL to change them, for example for a key
+    from the China region.
+    """
+    key = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY")
+    base_env = os.environ.get("QWEN_BASE_URL")
+    if not key and not base_env:
         return None
+    base = base_env or QWEN_DEFAULT_BASE
+    model = os.environ.get("QWEN_MODEL") or QWEN_DEFAULT_MODEL
 
     def call(system: str, user: str) -> str:
         headers = {"Content-Type": "application/json"}
@@ -111,3 +123,75 @@ def parse_json_object(text: str) -> Dict[str, Any]:
                 except json.JSONDecodeError as exc:
                     raise LLMError(f"invalid JSON from model: {exc}") from exc
     raise LLMError("unterminated JSON object in model output")
+
+
+class FallbackClient:
+    """Try providers in order. The first answer that passes the checks wins.
+
+    A provider is skipped when its call fails, when its answer holds no JSON object, or when the
+    caller's own check rejects the answer. `last_provider` names the one that answered.
+    """
+
+    def __init__(self, providers: List[Tuple[str, LLMClient]]) -> None:
+        self.providers = providers
+        self.last_provider = ""
+
+    @property
+    def names(self) -> List[str]:
+        return [name for name, _ in self.providers]
+
+    def describe(self) -> str:
+        if len(self.names) == 1:
+            return self.names[0]
+        return f"{self.names[0]}, falling back to {', then '.join(self.names[1:])}"
+
+    def ask(self, system: str, user: str, check: Optional[Check] = None) -> str:
+        errors: List[str] = []
+        for name, client in self.providers:
+            try:
+                text = client(system, user)
+                parse_json_object(text)  # every task here expects a JSON object
+                if check is not None:
+                    check(text)
+            except LLMError as exc:
+                log.warning("LLM provider %s unusable, trying the next one: %s", name, exc)
+                errors.append(f"{name}: {exc}")
+                continue
+            self.last_provider = name
+            return text
+        self.last_provider = ""
+        raise LLMError("no LLM provider gave a usable answer (" + "; ".join(errors) + ")")
+
+    def __call__(self, system: str, user: str) -> str:
+        return self.ask(system, user)
+
+
+def build_client(provider: Optional[str] = None) -> Optional[FallbackClient]:
+    """Qwen first when its key is set, Claude after it. Returns None when no key is available.
+
+    `provider` (or the LLM_PROVIDER variable) can be "qwen" or "claude" to use only that one.
+    """
+    choice = (provider or os.environ.get("LLM_PROVIDER") or "auto").strip().lower()
+    if choice not in PROVIDERS:
+        raise ValueError(f"unknown LLM provider '{choice}'; use one of {', '.join(PROVIDERS)}")
+    chain: List[Tuple[str, LLMClient]] = []
+    if choice in ("auto", "qwen"):
+        qwen = qwen_client()
+        if qwen:
+            chain.append(("qwen", qwen))
+    if choice in ("auto", "claude"):
+        claude = claude_client()
+        if claude:
+            chain.append(("claude", claude))
+    return FallbackClient(chain) if chain else None
+
+
+def ask_json(client: LLMClient, system: str, user: str, check: Optional[Check] = None) -> str:
+    """Call any client. A FallbackClient also gets the caller's check; a plain function just answers."""
+    ask = getattr(client, "ask", None)
+    if ask is not None:
+        return ask(system, user, check)
+    text = client(system, user)
+    if check is not None:
+        check(text)
+    return text
