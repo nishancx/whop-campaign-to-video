@@ -130,7 +130,7 @@ def _get_footage(args: Any, spec: CampaignSpec, folder: Path) -> List[pick.Clip]
     for cand in todo:
         print(f"      downloading {cand.kind}: {cand.url[:80]}", flush=True)
         try:
-            download.download(cand, folder, args.max_mb * 1024 * 1024)
+            download.download(cand, folder, args.max_mb * 1024 * 1024, max_files=args.files_per_folder)
         except download.DownloadError as exc:
             log.warning("%s", exc)
     for cand in candidates:

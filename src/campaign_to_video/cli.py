@@ -66,6 +66,7 @@ def _parser() -> argparse.ArgumentParser:
     au.add_argument("--no-download", action="store_true", help="never download; use clips already in the cache folder")
     au.add_argument("--max-mb", type=int, default=download.DEFAULT_MAX_BYTES // (1024 * 1024), help="size cap per download")
     au.add_argument("--link-limit", type=int, default=3, help="most brief links to download")
+    au.add_argument("--files-per-folder", type=int, default=download.DEFAULT_FOLDER_FILES, help="most videos taken from one Drive folder")
     au.add_argument("--cache", type=Path, default=Path("cache"))
     au.add_argument("--out", type=Path, default=Path("out"))
     au.add_argument("--refresh", action="store_true", help="ignore the cached campaign data")
@@ -92,6 +93,7 @@ def _parser() -> argparse.ArgumentParser:
     fp.add_argument("--yes", action="store_true", help="download the supported links (default is a dry run)")
     fp.add_argument("--max-mb", type=int, default=download.DEFAULT_MAX_BYTES // (1024 * 1024), help="size cap per download")
     fp.add_argument("--limit", type=int, default=3, help="most links to download in one run")
+    fp.add_argument("--files-per-folder", type=int, default=download.DEFAULT_FOLDER_FILES, help="most videos taken from one Drive folder")
     return p
 
 
@@ -132,7 +134,7 @@ def footage(args: argparse.Namespace) -> int:
     saved: List[Path] = []
     for cand in todo:
         try:
-            saved += download.download(cand, dest, args.max_mb * 1024 * 1024)
+            saved += download.download(cand, dest, args.max_mb * 1024 * 1024, max_files=args.files_per_folder)
         except download.DownloadError as exc:
             log.error("%s", exc)
     for path in saved:

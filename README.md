@@ -47,7 +47,7 @@ A campaign URL also works (`./campaign-to-video "<url>"`), but then the site sho
 
 Exit codes: 0 made and checked, 1 made but a check failed, 2 could not read the campaign, 3 brief blocked, 4 no usable footage, 5 saved page needed, 6 nothing made.
 
-What it cannot do: Drive folders and YouTube links need a manual download (put the clips in the folder it prints, then run the same command again). It never posts for you.
+What it cannot do: private or limited links still need a manual download (put the clips in the folder it prints, then run the same command again). It never posts for you.
 
 The commands below are the individual steps, for when you want control.
 
@@ -68,7 +68,9 @@ PYTHONPATH=src python3 -m campaign_to_video make-video <campaign-url> \
 - **Speech filter:** with `--transcribe`, segments that look like music or noise are dropped. A clip with too little speech is treated as having none, and the hook comes from the brief's example caption instead.
 - **Saved pages:** save the campaign page as described in the quick start and pass it with `--html page.html`.
 - **Footage:** run `footage <url>` to list the brief's links (dry run, nothing is downloaded). Add `--yes` to download. Files go to `cache/footage/<campaign_id>/`. Then pass one to `--footage`.
-- **Download support:** direct video links, Dropbox files and folders (zip, videos only), single Google Drive files, and YouTube when `yt-dlp` is already on your PATH. Drive folders need a manual download.
+- **Download support:** direct video links, Dropbox files and folders (zip, videos only), single Google Drive files, public Google Drive folders (needs `gdown`), and single YouTube videos (needs `yt-dlp`). YouTube channel, playlist and search links are refused because they could mean hundreds of files.
+- **Drive folders:** the folder is listed, then up to `--files-per-folder` (default 6) video files are downloaded one by one with the usual size cap. Google limits downloads of popular files ("Quota exceeded"). The tool tries other files in the folder and reports the reason if none works.
+- **Download tools:** `gdown` is in the project environment (`python3 -m venv --system-site-packages .venv && .venv/bin/pip install gdown==5.2.2`). The current `yt-dlp` needs Python 3.10 or newer, so it lives in its own environment (`python3.13 -m venv .venv-ytdlp && .venv-ytdlp/bin/pip install "yt-dlp[default]==2026.12.12"`). YouTube also needs a JavaScript runtime such as Deno or Node. `./campaign-to-video` uses these environments when they exist. YouTube changes often, so update `yt-dlp` if YouTube downloads start to fail.
 - **Download safety:** HTTPS and a short host allow-list only, a size cap (`--max-mb`, default 1024), `--limit` links per run, ffprobe validation, and no archive extras kept.
 - **Transcript:** pass `--transcript file.json` (Whisper-style JSON with `segments` and optional `words`), or add `--transcribe` to run local faster-whisper on the footage.
 - **Whisper models:** `--whisper-model small` is the default. The model must already be in the local cache. The tool never downloads models. Transcripts are cached under `cache/transcripts/`.

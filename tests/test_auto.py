@@ -355,13 +355,13 @@ class AutoFlowTests(unittest.TestCase):
         refs.append({"mediaType": "external", "url": "https://drive.google.com/drive/folders/NOPE"})
         calls = []
 
-        def fake_download(cand, dest, max_bytes, opener=None):
+        def fake_download(cand, dest, max_bytes, opener=None, max_files=6):
             calls.append((cand.kind, max_bytes))
             Path(dest).mkdir(parents=True, exist_ok=True)  # the real downloader does this too
             make_clip(Path(dest) / f"got{len(calls)}.mp4", 12)
             return []
 
-        with mock.patch.object(download, "download", fake_download), mock.patch.object(download, "plan_downloads", lambda links, opener=None: [download.classify(u) for u in links]):
+        with mock.patch.object(download, "download", fake_download), mock.patch.object(download, "_gdown_available", return_value=False), mock.patch.object(download, "plan_downloads", lambda links, opener=None: [download.classify(u) for u in links]):
             code, output = self.run_auto(make_page(refs=refs), "--link-limit", "2", "--max-mb", "50", footage=False)
         self.assertEqual(len(calls), 2)
         self.assertTrue(all(k == "dropbox_file" and m == 50 * 1024 * 1024 for k, m in calls))

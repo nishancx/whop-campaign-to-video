@@ -13,6 +13,11 @@ dependencies = ["Pillow==11.3.0"]
 [project.optional-dependencies]
 # Local speech-to-text for the transcribe step. Models are never downloaded automatically.
 transcribe = ["faster-whisper==1.2.1"]
+# Public Drive folders in the footage download step (lists the folder only).
+download = ["gdown==5.2.2"]
+# YouTube video links. The current yt-dlp needs Python 3.10 or newer, so the project keeps it in its own
+# environment: python3.13 -m venv .venv-ytdlp && .venv-ytdlp/bin/pip install "yt-dlp[default]==2026.12.12"
+youtube = ["yt-dlp[default]==2026.12.12; python_version >= '3.10'"]
 
 [project.scripts]
 campaign-to-video = "campaign_to_video.cli:main"

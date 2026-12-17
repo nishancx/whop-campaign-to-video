@@ -4,3 +4,4 @@ __pycache__/
 cache/
 out/
 *.mp4
+.venv-ytdlp/

@@ -9,16 +9,19 @@ Rules this module keeps:
 
 from __future__ import annotations
 
+import html as html_lib
+import importlib.util
 import logging
 import re
 import shutil
 import subprocess
+import sys
 import urllib.error
 import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List, Optional, Tuple
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from .build import BuildError, probe
@@ -27,6 +30,7 @@ log = logging.getLogger(__name__)
 
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
 DEFAULT_MAX_BYTES = 1024 * 1024 * 1024  # 1 GiB per download
+DEFAULT_FOLDER_FILES = 6  # most video files taken from one Drive folder
 CHUNK = 1024 * 1024
 ALLOWED_HOSTS = (
     "drive.google.com",
@@ -56,6 +60,38 @@ class Candidate:
     size: Optional[int] = None
 
 
+def _project_ytdlp() -> Optional[Path]:
+    """The yt-dlp in the project's own newer-Python environment, if it was set up."""
+    path = Path(__file__).resolve().parents[2] / ".venv-ytdlp" / "bin" / "yt-dlp"
+    return path if path.is_file() else None
+
+
+def _ytdlp_command() -> Optional[List[str]]:
+    """How to run yt-dlp. The project's own copy first (it can be newer than this Python allows), then a
+    module of this Python, then a program on PATH. None when there is none."""
+    own = _project_ytdlp()
+    if own is not None:
+        return [str(own)]
+    if importlib.util.find_spec("yt_dlp") is not None:
+        return [sys.executable, "-m", "yt_dlp"]
+    exe = shutil.which("yt-dlp")
+    return [exe] if exe else None
+
+
+def _gdown_available() -> bool:
+    return importlib.util.find_spec("gdown") is not None
+
+
+def _is_youtube_video(parsed) -> bool:
+    """A single video link. Channel, playlist and search links are refused: they could mean hundreds of files."""
+    host = parsed.netloc.lower()
+    if host == "youtu.be":
+        return bool(parsed.path.strip("/"))
+    if parsed.path.startswith("/shorts/") or parsed.path.startswith("/live/"):
+        return True
+    return parsed.path == "/watch" and bool(parse_qs(parsed.query).get("v"))
+
+
 def classify(url: str) -> Candidate:
     parsed = urlparse(url)
     host = parsed.netloc.lower()
@@ -64,7 +100,9 @@ def classify(url: str) -> Candidate:
         return Candidate(url, "unsupported", False, "only https links are downloaded")
     if host.endswith("drive.google.com"):
         if "/drive/folders/" in path or "/folders/" in path:
-            return Candidate(url, "drive_folder", False, "Drive folders cannot be listed without gdown; download the files by hand")
+            if _gdown_available():
+                return Candidate(url, "drive_folder", True, "lists the folder, then downloads its video files one by one")
+            return Candidate(url, "drive_folder", False, "needs gdown to list a Drive folder; install it or download the files by hand")
         if _drive_id(url):
             return Candidate(url, "drive_file", True)
     if host in ("www.dropbox.com", "dropbox.com"):
@@ -73,9 +111,11 @@ def classify(url: str) -> Candidate:
         if path.startswith(("/scl/fi/", "/s/")):
             return Candidate(url, "dropbox_file", True)
     if host in ("www.youtube.com", "youtube.com", "m.youtube.com", "youtu.be"):
-        if shutil.which("yt-dlp"):
-            return Candidate(url, "youtube", True, "uses the yt-dlp found on PATH")
-        return Candidate(url, "youtube", False, "needs yt-dlp on PATH; install it yourself or download by hand")
+        if not _is_youtube_video(parsed):
+            return Candidate(url, "unsupported", False, "a YouTube channel or playlist link, not one video; pick a video by hand")
+        if _ytdlp_command() is not None:
+            return Candidate(url, "youtube", True, "downloaded with yt-dlp, up to 1080p")
+        return Candidate(url, "youtube", False, "needs yt-dlp; install it or download the video by hand")
     if Path(path).suffix.lower() in VIDEO_EXTS and host in ALLOWED_HOSTS:
         return Candidate(url, "direct", True)
     return Candidate(url, "unsupported", False, f"host or link type not supported: {host or url[:40]}")
@@ -141,7 +181,7 @@ def _open(req: urllib.request.Request, opener: Optional[Opener]):
 
 def head_size(cand: Candidate, opener: Optional[Opener] = None) -> Optional[int]:
     """Best-effort size in bytes. Returns None when the host does not say."""
-    if not cand.supported or cand.kind in ("youtube", "drive_file", "dropbox_folder"):
+    if not cand.supported or cand.kind in ("youtube", "drive_file", "drive_folder", "dropbox_folder"):
         return None
     req = urllib.request.Request(request_url(cand), method="HEAD", headers={"User-Agent": "campaign-to-video/0.1"})
     try:
@@ -153,12 +193,44 @@ def head_size(cand: Candidate, opener: Optional[Opener] = None) -> Optional[int]
         return None
 
 
-def _stream(cand: Candidate, dest_dir: Path, max_bytes: int, opener: Optional[Opener]) -> Path:
-    req = urllib.request.Request(request_url(cand), headers={"User-Agent": "campaign-to-video/0.1"})
+def _page_title(page: str) -> str:
+    match = re.search(r"<title>(.*?)</title>", page, re.S | re.I)
+    return html_lib.unescape(match.group(1)).strip()[:80] if match else ""
+
+
+def _drive_confirm_url(page: str) -> Optional[str]:
+    """Large Drive files first show a 'cannot scan for viruses' page whose form leads to the file."""
+    form = re.search(r'<form[^>]*id="download-form"[^>]*action="([^"]+)"', page)
+    if not form:
+        return None
+    action = html_lib.unescape(form.group(1))
+    parsed = urlparse(action)
+    if parsed.scheme != "https" or parsed.netloc.lower() not in ALLOWED_HOSTS:
+        return None
+    fields = {k: html_lib.unescape(v) for k, v in re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', page)}
+    return action + ("&" if "?" in action else "?") + urlencode(fields)
+
+
+def _stream(
+    cand: Candidate,
+    dest_dir: Path,
+    max_bytes: int,
+    opener: Optional[Opener],
+    confirm_url: Optional[str] = None,
+) -> Path:
+    req = urllib.request.Request(confirm_url or request_url(cand), headers={"User-Agent": "campaign-to-video/0.1"})
     with _open(req, opener) as resp:
         ctype = (resp.headers.get("Content-Type") or "").lower()
         if ctype.startswith("text/html"):
-            raise DownloadError("the host returned a web page, not a file (permission or quota page)")
+            page = resp.read(300_000).decode("utf-8", "replace")
+            if cand.kind == "drive_file" and confirm_url is None:
+                follow = _drive_confirm_url(page)
+                if follow:
+                    return _stream(cand, dest_dir, max_bytes, opener, confirm_url=follow)
+            title = _page_title(page)
+            raise DownloadError(
+                "the host sent a web page, not the file" + (f' ("{title}")' if title else "") + ": a permission or download-limit page"
+            )
         declared = resp.headers.get("Content-Length")
         if declared and declared.isdigit() and int(declared) > max_bytes:
             raise DownloadError(f"file is {int(declared) // (1024 * 1024)} MB, over the {max_bytes // (1024 * 1024)} MB cap")
@@ -219,36 +291,92 @@ def _extract_videos(archive: Path, dest_dir: Path, max_bytes: int) -> List[Path]
 
 
 def _youtube(cand: Candidate, dest_dir: Path, max_bytes: int) -> Path:
-    exe = shutil.which("yt-dlp")
-    if not exe:
-        raise DownloadError("yt-dlp is not on PATH; install it yourself or download the video by hand")
+    base = _ytdlp_command()
+    if not base:
+        raise DownloadError("yt-dlp is not installed; install it or download the video by hand")
     template = str(dest_dir / "%(id)s.%(ext)s")
-    cmd = [
-        exe, "--no-playlist", "--max-filesize", str(max_bytes), "-f", "bv*[height<=1080]+ba/b",
-        "--merge-output-format", "mp4", "--print", "after_move:filepath", "-o", template, cand.url,
+    cmd = base + [
+        "--no-playlist", "--playlist-items", "1", "--max-downloads", "1",
+        "--max-filesize", str(max_bytes), "--socket-timeout", "30", "--retries", "3", "--no-warnings",
+        "-f", "bv*[height<=1080]+ba/b[height<=1080]/b", "--merge-output-format", "mp4",
+        "--print", "after_move:filepath", "-o", template, cand.url,
     ]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=900)
+    except subprocess.CalledProcessError as exc:
+        # --max-downloads ends with exit code 101 after a successful download
+        if exc.returncode == 101 and exc.stdout.strip():
+            result = exc
+        else:
+            raise DownloadError(f"yt-dlp failed for {cand.url}: {_short(exc.stderr)}") from exc
     except (OSError, subprocess.SubprocessError) as exc:
-        stderr = getattr(exc, "stderr", "") or ""
-        raise DownloadError(f"yt-dlp failed for {cand.url}: {exc} {stderr[-300:]}") from exc
-    lines = [ln for ln in result.stdout.splitlines() if ln.strip()]
+        raise DownloadError(f"yt-dlp failed for {cand.url}: {exc}") from exc
+    lines = [ln for ln in (result.stdout or "").splitlines() if ln.strip()]
     if not lines:
-        raise DownloadError(f"yt-dlp reported no file for {cand.url}")
+        raise DownloadError(f"yt-dlp downloaded nothing for {cand.url}: the video may be too large (over the size cap) or private")
     return Path(lines[-1].strip())
 
 
-def _validated(paths: List[Path]) -> List[Path]:
-    """Keep files ffprobe accepts as video. Delete the rest."""
+def _short(text: Optional[str]) -> str:
+    """The useful tail of a tool's error output."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    return " | ".join(lines[-2:])[:300] if lines else "no error text"
+
+
+def list_drive_folder(url: str) -> List[Tuple[str, str]]:
+    """(file id, file name) for every file in a public Drive folder. Lists only; nothing is downloaded."""
+    try:
+        import gdown
+    except ImportError as exc:
+        raise DownloadError("gdown is not installed; install it or download the folder by hand") from exc
+    try:
+        entries = gdown.download_folder(url=url, quiet=True, skip_download=True, remaining_ok=True, use_cookies=False)
+    except Exception as exc:  # gdown raises plain exceptions for private folders and quota pages
+        raise DownloadError(f"cannot list the Drive folder ({_short(str(exc))}); it may be private") from exc
+    return [(e.id, Path(e.path).name) for e in (entries or [])]
+
+
+def _drive_folder(cand: Candidate, dest_dir: Path, max_bytes: int, opener: Optional[Opener], max_files: int) -> List[Path]:
+    """List a Drive folder, then download its video files one by one with the usual caps."""
+    listed = list_drive_folder(cand.url)
+    videos = [(fid, name) for fid, name in listed if Path(name).suffix.lower() in VIDEO_EXTS]
+    if not videos:
+        kinds = ", ".join(sorted({Path(n).suffix.lower() or "(no extension)" for _, n in listed})[:6])
+        raise DownloadError(
+            "the Drive folder is empty" if not listed else f"the Drive folder has {len(listed)} file(s) but no videos (found: {kinds})"
+        )
+    saved: List[Path] = []
+    wanted = max(max_files, 1)
+    failures: List[str] = []
+    # Keep going past a failed file (a limit page, a too-large file) until enough are saved,
+    # but never try more than three times as many files as wanted.
+    for fid, name in sorted(videos, key=lambda item: item[1])[: wanted * 3]:
+        if len(saved) >= wanted:
+            break
+        file_cand = Candidate(f"https://drive.google.com/file/d/{fid}/view", "drive_file", True)
+        try:
+            saved.append(_stream(file_cand, dest_dir, max_bytes, opener))
+        except DownloadError as exc:
+            log.warning("skipping %s: %s", name, exc)
+            failures.append(str(exc))
+    if not saved and failures:
+        raise DownloadError(f"no file could be downloaded from the Drive folder; the last problem: {failures[-1]}")
+    return saved
+
+
+def _validated(paths: List[Path]) -> Tuple[List[Path], List[str]]:
+    """Keep files ffprobe accepts as video and delete the rest. Returns (videos, names that were not videos)."""
     good: List[Path] = []
+    rejected: List[str] = []
     for path in paths:
         try:
             probe(path)
             good.append(path)
         except BuildError as exc:
-            log.warning("deleting %s, not a readable video: %s", path.name, exc)
+            log.warning("deleting %s, not a readable video: %s", path.name, _short(str(exc)))
+            rejected.append(path.name)
             path.unlink(missing_ok=True)
-    return good
+    return good, rejected
 
 
 def download(
@@ -256,6 +384,7 @@ def download(
     dest_dir: Path,
     max_bytes: int = DEFAULT_MAX_BYTES,
     opener: Optional[Opener] = None,
+    max_files: int = DEFAULT_FOLDER_FILES,
 ) -> List[Path]:
     """Download one candidate. Returns the validated video files it produced."""
     if not cand.supported:
@@ -263,14 +392,18 @@ def download(
     dest_dir.mkdir(parents=True, exist_ok=True)
     if cand.kind == "youtube":
         files = [_youtube(cand, dest_dir, max_bytes)]
+    elif cand.kind == "drive_folder":
+        files = _drive_folder(cand, dest_dir, max_bytes, opener, max_files)
     else:
         saved = _stream(cand, dest_dir, max_bytes, opener)
         if zipfile.is_zipfile(saved):
             files = _extract_videos(saved, dest_dir, max_bytes)
         else:
             files = [saved]
-    videos = _validated(files)
+    videos, rejected = _validated(files)
     if not videos:
+        if rejected:
+            raise DownloadError(f"what was downloaded is not a video: {', '.join(rejected[:3])}")
         raise DownloadError(f"no readable video came from {cand.url[:80]}")
     return videos
 
