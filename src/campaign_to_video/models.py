@@ -98,7 +98,10 @@ class VideoPlan:
     hook_variants: List[str] = field(default_factory=list)
     caption_body: str = ""
     caption: str = ""
-    layout: str = "auto"  # "auto" | "crop" | "blur"
+    layout: str = "auto"  # decided by the plan step: "native" | "crop" | "blur" ("auto" only before it runs)
+    canvas: Optional[List[int]] = None  # [width, height] of the output picture, decided by the plan step
+    rules: Dict[str, Any] = field(default_factory=dict)  # the guidelines resolved for this video (see guidelines.py)
+    story: Optional[Dict[str, Any]] = None  # the one movie or series the shots come from, and the beats
     overlays: bool = True  # draw our hook and captions; off when the footage already has text
     watermark: Optional[Dict[str, Any]] = None  # file, position, scale, opacity of the logo applied
     retention: Optional[Dict[str, Any]] = None  # dead-air cuts and zoom changes applied

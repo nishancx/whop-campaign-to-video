@@ -359,7 +359,7 @@ class EnglishFirstTests(unittest.TestCase):
         with self.assertLogs("campaign_to_video.sourcing", level="WARNING") as logs:
             sourcing.find_footage(spec(), tmp, 1, searcher=lambda q, p, n: results, downloader=downloader, inspector=inspector)
         self.assertEqual(got, ["en"])
-        self.assertTrue(any("only English" in line for line in logs.output))
+        self.assertTrue(any("English footage only" in line for line in logs.output))
 
     def test_searches_ask_for_us_results(self):
         seen = []
@@ -433,43 +433,94 @@ class AutoMontageTests(unittest.TestCase):
         self.assertTrue(auto.montage_wanted(self.args(montage="on"), spec(footage_links=["x"]), "official_clip"))
 
 
-class MontageSourceChoiceTests(unittest.TestCase):
+class StorySourceTests(unittest.TestCase):
+    """auto._story_source: the plan's rules decide which title and source are acceptable."""
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.args = mock.Mock(queries=None, count=1, no_find=False, max_mb=300, find_per_query=3)
+        self.args = mock.Mock(cache=self.tmp / "cache", max_mb=300, find_per_query=3)
+        self.rules = auto.guidelines.resolve(spec(), "sound_edit", True)
+        self.folder = self.tmp / "footage"
 
-    def clip(self, name, duration=300.0):
-        from campaign_to_video.pick import Clip
+    def fake_find(self, outcomes):
+        calls = []
 
-        return Clip(self.tmp / name, duration, 1920, 1080, True, 1000)
+        def find(s, folder, count, **kwargs):
+            work = kwargs["work"]
+            calls.append(work.title)
+            outcome = outcomes[work.title]
+            if outcome is None:
+                raise sourcing.SourcingError("nothing")
+            folder.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=120", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(folder / f"{work.title}.mp4")], check=True)
+            record = {"id": work.title, "file": f"{work.title}.mp4", "title": outcome, "url": "https://www.youtube.com/watch?v=x", "provider": "youtube", "channel": "Fan", "height": 1080}
+            return [record]
 
-    def test_a_used_source_triggers_a_new_search_and_the_new_one_is_taken(self):
-        old, new = self.clip("old.mp4"), self.clip("new.mp4", 420.0)
-        with mock.patch.object(sourcing, "find_footage") as find, mock.patch.object(auto.pick, "scan_clips", lambda f: [old, new] if find.called else [old]):
-            got = auto._montage_sources(self.args, spec(), self.tmp, None, {old.key})
-        find.assert_called_once()
-        self.assertTrue(find.call_args.kwargs["montage"])
-        self.assertEqual([c.path.name for c in got], ["new.mp4"])
+        return find, calls
 
-    def test_an_unused_source_is_used_without_searching(self):
-        fresh = self.clip("fresh.mp4")
-        with mock.patch.object(auto.pick, "scan_clips", lambda f: [fresh]), mock.patch.object(sourcing, "find_footage") as find:
-            got = auto._montage_sources(self.args, spec(), self.tmp, None, set())
-        find.assert_not_called()
-        self.assertEqual(len(got), 1)
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg is not installed")
+    def test_titles_are_tried_in_order_until_one_gives_a_source(self):
+        works = [stories_work("Alpha"), stories_work("Beta"), stories_work("Gamma")]
+        find, calls = self.fake_find({"Alpha": None, "Beta": "Beta movie saddest scenes compilation", "Gamma": "Gamma scenes"})
+        notes = []
+        with mock.patch.object(auto.stories, "discover_works", return_value=works), mock.patch.object(sourcing, "find_footage", find), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertLogs("campaign_to_video", level="WARNING"):
+            clip, story, record = auto._story_source(self.args, spec(), self.rules, self.folder, None, notes)
+        self.assertEqual(calls, ["Alpha", "Beta"])
+        self.assertEqual((story["work"], story["kind"], story["source_matches_work"]), ("Beta", "film", True))
+        self.assertEqual(clip.path.name, "Beta.mp4")
+        self.assertEqual(auto.stories.load_used(self.args.cache, spec().campaign_id), {"beta"})  # not used again next time
 
-    def test_an_old_source_is_reused_only_when_the_search_finds_nothing(self):
-        old = self.clip("old.mp4")
-        with mock.patch.object(auto.pick, "scan_clips", lambda f: [old]), mock.patch.object(sourcing, "find_footage", side_effect=sourcing.SourcingError("nothing")):
-            with self.assertLogs("campaign_to_video", level="WARNING"):
-                got = auto._montage_sources(self.args, spec(), self.tmp, None, {old.key})
-        self.assertEqual([c.path.name for c in got], ["old.mp4"])
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg is not installed")
+    def test_the_rules_are_passed_to_the_search_and_a_subtitle_check_is_attached(self):
+        seen = {}
 
-    def test_short_videos_are_not_montage_sources(self):
-        with mock.patch.object(auto.pick, "scan_clips", lambda f: [self.clip("short.mp4", 30.0)]), mock.patch.object(sourcing, "find_footage", side_effect=sourcing.SourcingError("x")):
-            with self.assertLogs("campaign_to_video", level="WARNING"):
-                self.assertEqual(auto._montage_sources(self.args, spec(), self.tmp, None, set()), [])
+        def find(s, folder, count, **kwargs):
+            seen.update(kwargs)
+            raise sourcing.SourcingError("nothing")
+
+        with mock.patch.object(auto.stories, "discover_works", return_value=[stories_work("Alpha")]), mock.patch.object(sourcing, "find_footage", find), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertLogs("campaign_to_video", level="WARNING"):
+            self.assertIsNone(auto._story_source(self.args, spec(), self.rules, self.folder, None, []))
+        self.assertTrue(seen["montage"])
+        self.assertEqual(seen["rules"]["min_height"], 1080)
+        self.assertEqual(seen["work"].title, "Alpha")
+        self.assertIsNotNone(seen["verifier"])
+
+    def test_the_subtitle_check_follows_the_rules(self):
+        self.rules.source["no_burned_subtitles"] = False
+        seen = {}
+
+        def find(s, folder, count, **kwargs):
+            seen.update(kwargs)
+            raise sourcing.SourcingError("nothing")
+
+        with mock.patch.object(auto.stories, "discover_works", return_value=[stories_work("Alpha")]), mock.patch.object(sourcing, "find_footage", find), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertLogs("campaign_to_video", level="WARNING"):
+            auto._story_source(self.args, spec(), self.rules, self.folder, None, [])
+        self.assertIsNone(seen["verifier"])
+
+    def test_no_titles_means_no_source(self):
+        with mock.patch.object(auto.stories, "discover_works", return_value=[]), contextlib.redirect_stdout(io.StringIO()), self.assertLogs("campaign_to_video", level="WARNING"):
+            self.assertIsNone(auto._story_source(self.args, spec(), self.rules, self.folder, None, []))
+
+    def test_the_subtitle_verifier_rejects_notes_when_it_cannot_run_and_accepts(self):
+        notes = []
+        verify = auto._subtitle_verifier(self.tmp, notes)
+        with mock.patch("campaign_to_video.ocr.burned_subtitles", return_value=(True, "subtitle-like text in 5 of 10 sampled frames")):
+            self.assertIn("burned into the picture", verify(Path("v.mp4")))
+        with mock.patch("campaign_to_video.ocr.burned_subtitles", return_value=(False, "none")):
+            self.assertIsNone(verify(Path("v.mp4")))
+        with mock.patch("campaign_to_video.ocr.burned_subtitles", return_value=(None, "needs macOS")):
+            self.assertIsNone(verify(Path("v.mp4")))
+            self.assertIsNone(verify(Path("v.mp4")))
+        self.assertEqual(len(notes), 1)  # the "could not run" note is written once
+        self.assertIn("needs macOS", notes[0])
+
+
+def stories_work(title, kind="film"):
+    return auto.stories.Work(title, kind, title)
 
 
 @unittest.skipUnless(HAS_FFMPEG, "ffmpeg is not installed")
@@ -492,10 +543,12 @@ class MontageEndToEndTests(unittest.TestCase):
 
             def fake_find(s, folder, count, **kwargs):
                 self.assertTrue(kwargs.get("montage"))
+                self.assertEqual(kwargs["work"].title, "Test Show")
+                self.assertEqual(kwargs["rules"]["min_height"], 1080)
                 folder.mkdir(parents=True, exist_ok=True)
                 subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=480x270:rate=15:duration=140", "-vf", "hue=h=t*40",
                                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "15", str(folder / "compilation.mp4")], check=True)
-                record = {"id": "vid1", "file": "compilation.mp4", "provider": "youtube", "url": "https://www.youtube.com/watch?v=vid1", "title": "Max emotional scenes compilation", "channel": "Fan", "licence": "not checked"}
+                record = {"id": "vid1", "file": "compilation.mp4", "provider": "youtube", "url": "https://www.youtube.com/watch?v=vid1", "title": "Test Show saddest scenes compilation", "channel": "Fan", "licence": "not checked", "height": 1080}
                 (folder / "sources.json").write_text(json.dumps([record]))
                 return [record]
 
@@ -505,6 +558,7 @@ class MontageEndToEndTests(unittest.TestCase):
             subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=330:duration=60", "-c:a", "aac", str(song_file)], check=True)
             out = io.StringIO()
             with mock.patch.object(sourcing, "find_footage", fake_find), mock.patch.object(lyrics, "find_song", lambda t, a, c: song_file), \
+                    mock.patch.object(auto.stories, "discover_works", return_value=[stories_work("Test Show", "TV series")]), \
                     mock.patch.object(lyrics, "listen", lambda p, c, m: song), contextlib.redirect_stdout(out):
                 code = cli.main([str(page), "--cache", str(root / "cache"), "--out", str(root / "out"), "--no-llm", "--no-transcribe", "--shots", "5", "--song-seconds", "12"])
             self.assertEqual(code, auto.EXIT_OK, out.getvalue())
@@ -523,9 +577,25 @@ class MontageEndToEndTests(unittest.TestCase):
             self.assertIn("5 shots in time order", checklist)
             self.assertIn("by speech recognition", checklist)
             self.assertIn("set the original sound to zero", checklist)
-            self.assertIn("compilation", checklist)
+            self.assertIn("one TV series: Test Show", checklist)
+            self.assertIn("shot 1: setup", checklist)
+            self.assertIn("guideline: real footage only", checklist)
             plan = json.loads(next((root / "out" / "work").rglob("plan.json")).read_text())
             self.assertEqual(plan["hook_text"], "do they let you hear me in heaven")
+            # the plan, not the build, carries the decisions
+            self.assertEqual((plan["layout"], plan["canvas"]), ("native", [480, 270]))
+            self.assertEqual(plan["rules"]["profile"], "story_montage")
+            self.assertEqual(plan["story"]["work"], "Test Show")
+            self.assertTrue(plan["story"]["source_matches_work"])
+            self.assertEqual(len(plan["story"]["beats"]), 5)
+            self.assertEqual(plan["story"]["beats"][0]["role"], "setup")
+            self.assertEqual(plan["story"]["beats"][-1]["role"], "aftermath")
+            size = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-select_streams", "v", "-of", "json", str(videos[0])], capture_output=True, text=True).stdout)["streams"][0]
+            self.assertEqual((size["width"], size["height"]), (480, 270))  # 16:9 kept, not a blurred 9:16
+            qa_report = json.loads(next((root / "out" / "work").rglob("qa.json")).read_text())
+            names = {c["name"]: c["ok"] for c in qa_report["checks"]}
+            self.assertTrue(names["original_shape_kept"] and names["story_from_one_title"])
+            self.assertTrue(qa_report["passed"])
             self.assertEqual(plan["start"], 0.0)
             work = json.loads(next((root / "out" / "work").rglob("lyrics.json")).read_text())
             last = work["segments"][-1]

@@ -72,7 +72,20 @@ def run_checks(
         checks.append(Check("max_length", duration <= spec.max_len + TOLERANCE, f"{duration:.1f}s vs max {spec.max_len}s"))
 
     w, h = info.get("width", 0), info.get("height", 0)
-    checks.append(Check("aspect_9_16", bool(h) and abs(w / h - 9 / 16) < 0.01, f"{w}x{h}"))
+    if plan.layout == "native":
+        # The plan chose to keep the picture's own shape (the guidelines say so), so the check is that it did.
+        want = plan.canvas or [w, h]
+        checks.append(Check("original_shape_kept", bool(h) and [int(w), int(h)] == [int(want[0]), int(want[1])], f"{w}x{h}, kept as the plan says"))
+    else:
+        checks.append(Check("aspect_9_16", bool(h) and abs(w / h - 9 / 16) < 0.01, f"{w}x{h}"))
+    rules = plan.rules or {}
+    if rules.get("source", {}).get("single_title"):
+        story = plan.story or {}
+        ok = bool(story.get("work")) and bool(story.get("source_matches_work"))
+        detail = f"all shots from {story.get('kind', 'one title')}: {story['work']}" if ok else "no single movie or series is named in the plan"
+        checks.append(Check("story_from_one_title", ok, detail))
+    if rules.get("layout") and rules["layout"].get("blur") is False and plan.layout == "blur":
+        checks.append(Check("no_blur", False, "the guidelines forbid blur, but the layout is blur"))
     if plan.overlays:
         checks.append(Check("hook_text_in_first_3s", bool(plan.hook_text.strip()), plan.hook_text[:60]))
     else:

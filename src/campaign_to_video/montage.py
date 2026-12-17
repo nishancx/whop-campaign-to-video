@@ -111,7 +111,7 @@ def drop_dark(src: Path, picks: List[Excerpt], cuts: List[float], duration: floa
     return out
 
 
-def stitch(src: Path, picks: List[Excerpt], out: Path, runner: Optional[Callable[[List[str]], None]] = None, audio: Optional[Path] = None) -> Path:
+def stitch(src: Path, picks: List[Excerpt], out: Path, runner: Optional[Callable[[List[str]], None]] = None, audio: Optional[Path] = None, crf: int = 17) -> Path:
     """Join the excerpts into one clip. The sound is `audio` when given, else silence (an empty track, so players accept it)."""
     info = probe(src)
     width, height = int(info["width"]) // 2 * 2, int(info["height"]) // 2 * 2
@@ -124,7 +124,7 @@ def stitch(src: Path, picks: List[Excerpt], out: Path, runner: Optional[Callable
             run([
                 "ffmpeg", "-y", "-loglevel", "error", "-ss", f"{pick.start:.3f}", "-i", str(src), "-t", f"{pick.length:.3f}", "-an",
                 "-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", str(part),
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-pix_fmt", "yuv420p", str(part),
             ])
             parts.append(part)
         listing = Path(tmp) / "list.txt"
@@ -145,7 +145,7 @@ def _check(cmd: List[str]) -> None:
         raise MontageError(f"ffmpeg failed: {exc} {(getattr(exc, 'stderr', '') or '')[-300:]}") from exc
 
 
-def make_story_clip(src: Path, out: Path, total_length: float, shots: int = 8, cuts: Optional[List[float]] = None, audio: Optional[Path] = None) -> Tuple[Path, List[Excerpt]]:
+def make_story_clip(src: Path, out: Path, total_length: float, shots: int = 8, cuts: Optional[List[float]] = None, audio: Optional[Path] = None, crf: int = 17) -> Tuple[Path, List[Excerpt]]:
     """Cut `shots` excerpts from the video, in time order, into one clip of `total_length` seconds."""
     try:
         duration = probe(src)["duration"]
@@ -157,4 +157,4 @@ def make_story_clip(src: Path, out: Path, total_length: float, shots: int = 8, c
         cuts = []
     length = total_length / shots
     picks = drop_dark(src, plan_excerpts(cuts, duration, shots, length), cuts, duration)
-    return stitch(src, picks, out, audio=audio), picks
+    return stitch(src, picks, out, audio=audio, crf=crf), picks

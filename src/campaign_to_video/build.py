@@ -198,36 +198,47 @@ def _wrap(draw: ImageDraw.ImageDraw, words: List[str], font, max_width: int) -> 
     return lines
 
 
+Canvas = Tuple[int, int]  # width, height of the output picture
+
+
 def _draw_text(
     img: Image.Image, words: List[str], active: Optional[int], size: int, center_y: int
 ) -> None:
     draw = ImageDraw.Draw(img)
+    width = img.width
     font = _font(size)
-    lines = _wrap(draw, words, font, WIDTH - 140)
+    lines = _wrap(draw, words, font, int(width - (140 if width <= 1200 else width * 0.14)))
     line_h = int(size * 1.25)
     y = center_y - (len(lines) * line_h) // 2
     space = draw.textlength(" ", font=font)
     for line in lines:
         total = sum(draw.textlength(words[i], font=font) for i in line) + space * (len(line) - 1)
-        x = (WIDTH - total) / 2
+        x = (width - total) / 2
         for i in line:
             color = YELLOW if i == active else WHITE
-            draw.text((x, y), words[i], font=font, fill=color, stroke_width=max(4, size // 14), stroke_fill=BLACK)
+            draw.text((x, y), words[i], font=font, fill=color, stroke_width=max(3, size // 14), stroke_fill=BLACK)
             x += draw.textlength(words[i], font=font) + space
         y += line_h
 
 
-def render_frame(hook: Optional[str], caption: Optional[CaptionEvent]) -> Image.Image:
-    img = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+def render_frame(hook: Optional[str], caption: Optional[CaptionEvent], canvas: Canvas = (WIDTH, HEIGHT)) -> Image.Image:
+    """The hook and caption on a transparent picture. A tall canvas has them high and low; a wide one keeps
+    both inside the picture, with the caption near the bottom."""
+    w, h = canvas
+    img = Image.new("RGBA", canvas, (0, 0, 0, 0))
+    if h >= w:
+        hook_size, cap_size, hook_y, cap_y = 84, 76, 320, 1380
+    else:
+        hook_size, cap_size, hook_y, cap_y = round(h * 0.075), round(h * 0.068), round(h * 0.16), round(h * 0.84)
     if hook:
-        _draw_text(img, hook.split(), None, 84, 320)
+        _draw_text(img, hook.split(), None, hook_size, hook_y)
     if caption:
-        _draw_text(img, caption.words, caption.active, 76, 1380)
+        _draw_text(img, caption.words, caption.active, cap_size, cap_y)
     return img
 
 
 def write_overlay(
-    out_dir: Path, duration: float, hook: str, events: List[CaptionEvent]
+    out_dir: Path, duration: float, hook: str, events: List[CaptionEvent], canvas: Canvas = (WIDTH, HEIGHT)
 ) -> Path:
     """Write PNG frames and an ffconcat list. Returns the list path."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -238,7 +249,7 @@ def write_overlay(
         key = (show_hook, idx)
         if key not in cache:
             name = f"ov_{len(cache):04d}.png"
-            render_frame(hook if show_hook else None, events[idx] if idx is not None else None).save(out_dir / name)
+            render_frame(hook if show_hook else None, events[idx] if idx is not None else None, canvas).save(out_dir / name)
             cache[key] = name
         last = cache[key]
         lines += [f"file '{last}'", f"duration {b - a:.3f}"]
@@ -293,10 +304,20 @@ def detect_content_crop(
 
 
 def choose_layout(layout: str, content_w: int, content_h: int) -> str:
-    """'auto' fills the frame when the picture is already near 9:16, else fits it over a blurred copy."""
+    """'auto' fills the frame when the picture is already near 9:16. Any other shape keeps its own shape
+    ('native'), with no blur. 'crop' and 'blur' are used only when asked for."""
     if layout != "auto":
         return layout
-    return "crop" if content_h and content_w / content_h <= NARROW_ASPECT else "blur"
+    return "crop" if content_h and content_w / content_h <= NARROW_ASPECT else "native"
+
+
+MAX_NATIVE_WIDTH = 1920
+
+
+def native_canvas(frame_w: int, frame_h: int, max_width: int = MAX_NATIVE_WIDTH) -> Canvas:
+    """The picture size that keeps the source's shape: its own size, at most `max_width` wide, with even sides."""
+    w = min(frame_w, max_width) // 2 * 2
+    return w, max(2, round(w * frame_h / frame_w)) // 2 * 2
 
 
 def has_audio(path: Path) -> bool:
@@ -338,6 +359,8 @@ def ffmpeg_cmd(
     zooms: Optional[List[Tuple[float, float, float]]] = None,
     has_audio_stream: bool = True,
     out_length: Optional[float] = None,
+    canvas: Optional[Canvas] = None,
+    crf: Optional[int] = None,
 ) -> List[str]:
     """Build the ffmpeg command. Run it with cwd set to the overlay directory.
 
@@ -346,18 +369,21 @@ def ffmpeg_cmd(
     """
     window = end - start
     length = out_length if out_length is not None else window
+    width, height = canvas or (WIDTH, HEIGHT)
     trim = f"fps=30,select='{_select(keeps)}',setpts=N/(30*TB)," if keeps else ""
     pre = f"crop={crop[0]}:{crop[1]}:{crop[2]}:{crop[3]}," if crop else ""
     if layout == "blur":
         base = (
-            f"[0:v]{trim}{pre}split=2[a][b];[a]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
-            f"crop={WIDTH}:{HEIGHT},boxblur=30:5[bg];[b]scale={WIDTH}:-2[fg];"
+            f"[0:v]{trim}{pre}split=2[a][b];[a]scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},boxblur=30:5[bg];[b]scale={width}:-2[fg];"
             "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[base]"
         )
+    elif layout == "native":
+        base = f"[0:v]{trim}{pre}scale={width}:{height}:flags=lanczos,setsar=1[base]"
     else:
         base = (
-            f"[0:v]{trim}{pre}scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
-            f"crop={WIDTH}:{HEIGHT},setsar=1[base]"
+            f"[0:v]{trim}{pre}scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},setsar=1[base]"
         )
     inputs = ["-ss", f"{start:.3f}", "-t", f"{window:.3f}", "-i", str(src)]
     parts = [base]
@@ -366,8 +392,8 @@ def ffmpeg_cmd(
     if zooms and any(z > 1.0 for _, _, z in zooms):
         # Punch-in: scale up per frame, then crop back to the frame size from the centre.
         parts.append(
-            f"[{stage}]scale=w='trunc({WIDTH}*({zoom_expression(zooms)})/2)*2':h=-2:eval=frame,"
-            f"crop={WIDTH}:{HEIGHT},setsar=1[zoomed]"
+            f"[{stage}]scale=w='trunc({width}*({zoom_expression(zooms)})/2)*2':h=-2:eval=frame,"
+            f"crop={width}:{height},setsar=1[zoomed]"
         )
         stage = "zoomed"
     if overlay:
@@ -378,10 +404,10 @@ def ffmpeg_cmd(
     if watermark:
         # Last on top, so captions never cover it. The looped image lasts as long as the clip.
         x, y = watermark_xy(watermark.position)
-        width = max(16, int(WIDTH * watermark.scale))
+        wm_width = max(16, int(width * watermark.scale))
         inputs += ["-loop", "1", "-framerate", "30", "-t", f"{length:.3f}", "-i", str(watermark.path)]
         parts.append(
-            f"[{next_input}:v]scale={width}:-1,format=rgba,colorchannelmixer=aa={watermark.opacity:.2f}[wm];"
+            f"[{next_input}:v]scale={wm_width}:-1,format=rgba,colorchannelmixer=aa={watermark.opacity:.2f}[wm];"
             f"[{stage}][wm]overlay={x}:{y}:shortest=1[marked]"
         )
         stage = "marked"
@@ -395,7 +421,7 @@ def ffmpeg_cmd(
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *inputs,
         "-filter_complex", graph, "-map", "[v]", "-map", audio_map,
         "-t", f"{length:.3f}", "-r", "30",
-        "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+        "-c:v", "libx264", "-preset", "medium", "-crf", str(crf if crf is not None else 20),
         "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out),
     ]
 
@@ -411,14 +437,21 @@ def build_video(
     overlays: bool = True,
     watermark: Optional[Watermark] = None,
     retention: Optional[RetentionPlan] = None,
+    canvas: Optional[Canvas] = None,
+    crf: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Render the final MP4. Returns what it decided: layout, bars trimmed, cuts and zooms."""
+    """Render the final MP4 exactly as the plan says. `layout`, `canvas` and `crf` come from the plan; this step
+    makes no policy choices. (A layout of "auto" is still understood, for the plan step to resolve.)"""
     out = out.resolve()
     info = probe(src)
     frame_w, frame_h = int(info["width"]), int(info["height"])
-    crop = detect_content_crop(src, start, end - start, frame_w, frame_h)
+    native = layout == "native"
+    crop = None if native else detect_content_crop(src, start, end - start, frame_w, frame_h)
     content_w, content_h = (crop[0], crop[1]) if crop else (frame_w, frame_h)
     used = choose_layout(layout, content_w, content_h)
+    if used == "native":
+        crop = None
+    out_canvas = canvas or (native_canvas(frame_w, frame_h) if used == "native" else (WIDTH, HEIGHT))
 
     window = end - start
     keeps_rel: Optional[List[Interval]] = None
@@ -436,7 +469,7 @@ def build_video(
         words = words_from_segments(segments, start, end)
         if keeps_rel:
             words = remap_words(words, keeps_rel)
-        work = write_overlay(work, out_len, hook, caption_events(words)).parent
+        work = write_overlay(work, out_len, hook, caption_events(words), out_canvas).parent
     else:
         out.parent.mkdir(parents=True, exist_ok=True)
         work = out.parent
@@ -446,7 +479,7 @@ def build_video(
         watermark = Watermark(watermark.path.resolve(), watermark.position, watermark.scale, watermark.opacity)
     cmd = ffmpeg_cmd(
         src.resolve(), out, start, end, used, crop, overlays, watermark,
-        keeps_rel, zooms, has_audio(src) if keeps_rel else True, out_len,
+        keeps_rel, zooms, has_audio(src) if keeps_rel else True, out_len, out_canvas, crf,
     )
     try:
         subprocess.run(cmd, cwd=str(work), capture_output=True, text=True, check=True)
@@ -455,6 +488,7 @@ def build_video(
         raise BuildError(f"ffmpeg failed for {src} ({start}-{end}s): {exc} {stderr[:400]}") from exc
     return {
         "layout": used,
+        "canvas": list(out_canvas),
         "crop": list(crop) if crop else None,
         "overlays": overlays,
         "watermark": (

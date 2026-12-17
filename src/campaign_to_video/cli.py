@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import download, energy, extract, ingest, plan as planner, qa, reach, retention, sourcing, transcribe
-from . import build
+from . import build, guidelines
 from .build import BuildError, Watermark, build_video, probe
 from .llm import build_client
 from .models import CampaignSpec, Segment
@@ -27,6 +27,9 @@ def _parser() -> argparse.ArgumentParser:
     mv.add_argument("--footage", type=Path, help="local source video (download it from the brief links first)")
     mv.add_argument("--transcript", type=Path, help="Whisper-style JSON transcript of the footage")
     mv.add_argument("--transcribe", action="store_true", help="transcribe the footage with local faster-whisper")
+    mv.add_argument("--guidelines", type=Path, help="house guidelines file (default: guidelines/default.json); the plan step reads it")
+    mv.add_argument("--rules", type=Path, help=argparse.SUPPRESS)  # resolved rules from the one-command flow
+    mv.add_argument("--story", type=Path, help=argparse.SUPPRESS)  # the story plan (one title, beats) from the one-command flow
     mv.add_argument("--lyrics", action="store_true", help="the --transcript holds the song's lyrics: show them as captions and use the first line as the hook")
     mv.add_argument("--whisper-model", default=transcribe.DEFAULT_MODEL, help="model name; must be cached locally")
     mv.add_argument("--html", type=Path, help="a campaign page you saved from your browser")
@@ -70,9 +73,10 @@ def _parser() -> argparse.ArgumentParser:
     au.add_argument("--queries", help='search phrases separated by ";", instead of ones made from the brief')
     au.add_argument("--find-per-query", type=int, default=sourcing.DEFAULT_PER_QUERY, help="results taken per search phrase")
     au.add_argument("--max-mb", type=int, default=download.DEFAULT_MAX_BYTES // (1024 * 1024), help="size cap per download")
+    au.add_argument("--guidelines", type=Path, help="house guidelines file (default: guidelines/default.json)")
     au.add_argument("--montage", choices=("auto", "on", "off"), default="auto",
                     help="story montage for sound edits: several shots in order from one long video, with the song's lyrics. auto uses it for sound edits with no footage in the brief")
-    au.add_argument("--shots", type=int, default=8, help="how many shots in a story montage")
+    au.add_argument("--shots", type=int, default=None, help="how many shots in a story montage (default: the guidelines)")
     au.add_argument("--song-seconds", type=float, default=27.0, help="length of the montage")
     au.add_argument("--silent", action="store_true", help="make the montage without the song's audio")
     au.add_argument("--lyrics-file", type=Path, help="your own lyrics, one line each (optionally '0:04 line'); replaces listening to the song")
@@ -293,6 +297,25 @@ def make_video(args: argparse.Namespace, preloaded: Optional[Tuple[Dict[str, Any
         else:
             log.warning("no LLM answer was usable; using the rule-based plan")
     # Sound edits get their audio replaced in the app, so speech gaps mean nothing there: zooms only.
+    # The plan step decides the rules, the layout and the picture size. The build below only follows them.
+    try:
+        rules = (
+            guidelines.Rules.from_dict(json.loads(args.rules.read_text(encoding="utf-8")))
+            if getattr(args, "rules", None)
+            else planner.plan_rules(spec, result.archetype, bool(getattr(args, "lyrics", False)), getattr(args, "guidelines", None))
+        )
+    except (OSError, json.JSONDecodeError, guidelines.GuidelineError) as exc:
+        log.error("%s", exc)
+        return 4
+    layout, canvas = planner.decide_layout(rules, int(info["width"]), int(info["height"]), args.layout)
+    video_plan.layout, video_plan.canvas, video_plan.rules = layout, list(canvas), rules.to_dict()
+    video_plan.notes += [f"guideline: {line}" for line in rules.applied]
+    if getattr(args, "story", None):
+        try:
+            video_plan.story = json.loads(args.story.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            log.error("cannot read the story plan %s: %s", args.story, exc)
+            return 4
     cut_segments = [] if result.archetype == "sound_edit" else segments
     if getattr(args, "lyrics", False) and segments:
         # The footage was cut to the song: keep all of it, and let the first lyric line be the hook.
@@ -315,7 +338,8 @@ def make_video(args: argparse.Namespace, preloaded: Optional[Tuple[Dict[str, Any
     try:
         decided = build_video(
             args.footage, video_path, video_plan.start, video_plan.end, "" if getattr(args, "lyrics", False) else video_plan.hook_text,
-            segments if getattr(args, "lyrics", False) else cut_segments, args.layout, video_plan.overlays, watermark, retention_plan,  # a sound edit gets new audio, so no speech subtitles
+            segments if getattr(args, "lyrics", False) else cut_segments, video_plan.layout, video_plan.overlays, watermark, retention_plan,
+            tuple(video_plan.canvas) if video_plan.canvas else None, int(rules.quality.get("crf", 20)),  # a sound edit gets new audio, so no speech subtitles
         )
         video_plan.retention = decided["retention"]
         video_plan.watermark = decided["watermark"]

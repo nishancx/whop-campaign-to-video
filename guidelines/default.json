@@ -1,0 +1,113 @@
+{
+  "version": 1,
+  "about": "House rules for every video. The plan step reads this file and turns it into the plan; the sourcing, montage and build steps only follow the plan. Change a rule here, not in the code. Keys under a profile replace the same keys under 'all'.",
+  "all": {
+    "source": {
+      "english_us_only": true,
+      "real_footage_only": true,
+      "min_height": 1080,
+      "fallback_min_height": 720,
+      "no_burned_subtitles": true,
+      "never_reuse": true
+    },
+    "layout": {
+      "shape": "native",
+      "blur": false,
+      "max_width": 1920,
+      "note": "keep the picture's own shape (for 16:9 footage the output stays 16:9); blur is never used for wide footage"
+    },
+    "captions": {
+      "inside_picture": true,
+      "by_line": true,
+      "max_words_per_group": 3,
+      "position": "bottom"
+    },
+    "quality": {
+      "crf": 16,
+      "keep_source_resolution": true
+    }
+  },
+  "profiles": {
+    "story_montage": {
+      "applies_to": "a sound edit with no footage in the brief",
+      "source": {
+        "single_title": true,
+        "kind": "one movie or one TV series",
+        "compilation_of_one_title": true,
+        "min_views": 20000,
+        "reject_words": [
+          "reaction",
+          "reactions",
+          "reacts",
+          "reacting",
+          "react",
+          "review",
+          "reviewed",
+          "commentary",
+          "analysis",
+          "breakdown",
+          "explained",
+          "ranking",
+          "ranked",
+          "top 10",
+          "top 5",
+          "facts",
+          "trivia",
+          "interview",
+          "behind the scenes",
+          "bloopers",
+          "gameplay",
+          "podcast",
+          "tiktok",
+          "shorts",
+          "edit",
+          "amv",
+          "slowed",
+          "reupload"
+        ],
+        "note": "a source is a compilation of many scenes from the title (so the story has an arc), not one scene, and not people reacting to it, talking about it or editing it",
+        "require_any_words": [
+          "compilation",
+          "scenes",
+          "moments",
+          "montage",
+          "tribute",
+          "best of",
+          "all scenes"
+        ],
+        "min_source_seconds": 240
+      },
+      "story": {
+        "shots": 8,
+        "order": "time",
+        "arc": [
+          "setup",
+          "setup",
+          "rising",
+          "rising",
+          "turn",
+          "loss",
+          "grief",
+          "aftermath"
+        ],
+        "must_be_obvious": true
+      },
+      "captions": {
+        "from": "lyrics",
+        "hook": "first_lyric_line",
+        "never_cut_mid_line": true
+      },
+      "audio": {
+        "song_audio": true,
+        "fade_out_seconds": 0.4,
+        "end_after_sung_line": true
+      }
+    },
+    "clip": {
+      "applies_to": "everything else",
+      "source": {
+        "single_title": false
+      }
+    }
+  }
+}

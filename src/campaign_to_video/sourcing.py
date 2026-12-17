@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
-from . import download
+from . import download, stories
 from .llm import LLMClient, LLMError, ask_json, parse_json_object
 from .models import CampaignSpec
 
@@ -260,12 +260,16 @@ def _words(text: str) -> List[str]:
     return [w for w in re.findall(r"[a-z0-9']+", text.lower()) if len(w) > 2]
 
 
-def score(c: Found, used: Optional[set] = None, min_seconds: float = MIN_SECONDS, montage: bool = False) -> float:
+def score(c: Found, used: Optional[set] = None, min_seconds: float = MIN_SECONDS, montage: bool = False, english: bool = True, real: bool = True, reject: Optional[List[str]] = None, require: Optional[List[str]] = None) -> float:
     """Higher is better. Excluded results score minus infinity."""
     if used and c.id in used:
         return -math.inf
-    if c.ai_markers or ai_markers(c.title + " " + c.snippet + " " + " ".join(c.tags)):
-        return -math.inf  # real footage only
+    if real and (c.ai_markers or ai_markers(c.title + " " + c.snippet + " " + " ".join(c.tags))):
+        return -math.inf  # the rules say real footage only
+    if reject and any(re.search(rf"\b{re.escape(w)}\b", c.title.lower()) for w in reject):
+        return -math.inf  # the rules name words that mark a video as the wrong kind of source (reactions, reviews, edits)
+    if require and not any(w in c.title.lower() for w in require):
+        return -math.inf  # the rules want a compilation of scenes, and the title does not say it is one
     d = c.duration or 0.0
     if d and (d < min_seconds or d > MAX_SECONDS):
         return -math.inf
@@ -295,19 +299,19 @@ def score(c: Found, used: Optional[set] = None, min_seconds: float = MIN_SECONDS
     if c.height >= 1080 or c.width >= 1080:
         s += 1.0
     s -= 2.0 * sum(1 for bad in BAD_WORDS if bad in title and not (montage and bad == "compilation"))
-    if foreign(c.title + " " + c.channel + " " + " ".join(c.tags)) or (c.language and not c.language.lower().startswith("en")):
-        s -= 8.0  # English and American content only
+    if english and (foreign(c.title + " " + c.channel + " " + " ".join(c.tags)) or (c.language and not c.language.lower().startswith("en"))):
+        s -= 8.0  # the rules say English and American content only
     if qwords and not (qwords & set(_words(c.title + " " + c.snippet))):
         s -= 3.0  # nothing in common with the search
     s -= 4.0 * sum(1 for w in PROMO_WORDS if w in title and w not in c.query.lower())
     return s
 
 
-def rank(results: List[Found], used: Optional[set] = None, min_seconds: float = MIN_SECONDS, montage: bool = False) -> List[Found]:
+def rank(results: List[Found], used: Optional[set] = None, min_seconds: float = MIN_SECONDS, montage: bool = False, english: bool = True, real: bool = True, reject: Optional[List[str]] = None, require: Optional[List[str]] = None) -> List[Found]:
     """Drop repeats and excluded results, score the rest, best first."""
     best: Dict[str, Found] = {}
     for item in results:
-        item.score = score(item, used, min_seconds, montage)
+        item.score = score(item, used, min_seconds, montage, english, real, reject, require)
         if item.score == -math.inf:
             continue
         key = f"{item.provider}:{item.id}"
@@ -610,10 +614,24 @@ def find_footage(
     inspector: Optional[Callable[[Found], Found]] = None,
     blocked_wait: float = 45.0,
     montage: bool = False,
+    rules: Optional[Dict[str, Any]] = None,
+    work: Optional[stories.Work] = None,
+    verifier: Optional[Callable[[Path], Optional[str]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Search, rank and download up to `count` clips into `folder`. Returns a record for each file saved."""
+    """Search, rank and download up to `count` clips into `folder`. Returns a record for each file saved.
+
+    `rules` are the plan's source rules (see guidelines.py): English only, real footage only, the lowest picture
+    height, the lowest view count. This function applies them and makes no choices of its own. `work` limits the
+    search to one movie or series. `verifier` looks at each download and returns a reason to reject it.
+    """
+    rules = rules or {}
+    english, real = bool(rules.get("english_us_only", True)), bool(rules.get("real_footage_only", True))
+    heights = list(dict.fromkeys([int(rules.get("min_height") or MIN_HEIGHT), int(rules.get("fallback_min_height") or rules.get("min_height") or MIN_HEIGHT)]))
+    min_views = int(rules.get("min_views") or 0)
     if montage and not providers and download._ytdlp_command():
         providers = ["youtube"]  # a montage is cut from one long video, so short-scene providers do not help
+    if not queries and work:
+        queries = stories.story_queries(work)
     if not queries and montage:
         queries = montage_queries(spec)
     if not queries:
@@ -626,46 +644,66 @@ def find_footage(
         queries = queries or make_queries(spec)
     log.info("looking for footage: %s", "; ".join(queries))
     pool = (searcher or search_all)(queries, providers, per_query)
-    ranked = rank(pool, used, MONTAGE_MIN_SECONDS if montage else max(spec.min_len or 0.0, MIN_SECONDS), montage)
+    ranked = rank(pool, used, float(rules.get("min_source_seconds") or MONTAGE_MIN_SECONDS) if montage else max(spec.min_len or 0.0, MIN_SECONDS), montage, english, real, list(rules.get("reject_words") or []), list(rules.get("require_any_words") or []))
+    if work:
+        ranked = [r for r in ranked if stories.title_matches(r.title, work.title)]  # every shot must come from this one title
     if not ranked:
         raise SourcingError("the search found no usable footage; give a search with --queries or supply clips")
     folder.mkdir(parents=True, exist_ok=True)
     records: List[Dict[str, Any]] = []
-    attempts = 0
-    for item in ranked:
-        if len(records) >= count or attempts >= count * 3:
-            break
-        attempts += 1
-        if inspector is not None or downloader is None:
-            item = (inspector or inspect)(item)
-            if item.ai_markers:
-                log.warning("skipping %s: it says it is AI-generated (%s)", item.title[:50] or item.id, ", ".join(item.ai_markers))
+    inspected: Dict[str, Found] = {}
+    for min_height in heights:
+        attempts = 0
+        for item in ranked:
+            if len(records) >= count or attempts >= count * 3:
+                break
+            if item.id in inspected and item.id in {r["id"] for r in records}:
                 continue
-            if item.language and not item.language.lower().startswith("en"):
-                log.warning("skipping %s: its language is %s, and only English footage is used", item.title[:50] or item.id, item.language)
-                continue
-            if item.height and item.height < MIN_HEIGHT:
-                log.warning("skipping %s: only %dp, the briefs reject blurry footage", item.title[:50] or item.id, item.height)
-                continue
-        try:
+            attempts += 1
+            if inspector is not None or downloader is None:
+                item = inspected.get(item.id) or (inspector or inspect)(item)
+                inspected[item.id] = item
+                if real and item.ai_markers:
+                    log.warning("skipping %s: it says it is AI-generated (%s)", item.title[:50] or item.id, ", ".join(item.ai_markers))
+                    continue
+                if english and item.language and not item.language.lower().startswith("en"):
+                    log.warning("skipping %s: its language is %s, and the rules say English footage only", item.title[:50] or item.id, item.language)
+                    continue
+                if item.height and item.height < min_height:
+                    log.warning("skipping %s: only %dp, the rules ask for %dp or better", item.title[:50] or item.id, item.height, min_height)
+                    continue
+                if min_views and item.views and item.views < min_views:
+                    log.warning("skipping %s: only %d views, so it is probably not a well-made compilation", item.title[:50] or item.id, item.views)
+                    continue
             try:
-                files = (downloader or _download)(item, folder, max_bytes)
+                try:
+                    files = (downloader or _download)(item, folder, max_bytes)
+                except download.DownloadError as exc:
+                    if "not a bot" not in str(exc) or not blocked_wait:
+                        raise
+                    # YouTube rate-limits bursts of requests. Wait, then try the same video once more.
+                    log.warning("YouTube asked for a pause; waiting %.0fs", blocked_wait)
+                    time.sleep(blocked_wait)
+                    files = (downloader or _download)(item, folder, max_bytes)
             except download.DownloadError as exc:
-                if "not a bot" not in str(exc) or not blocked_wait:
-                    raise
-                # YouTube rate-limits bursts of requests. Wait, then try the same video once more.
-                log.warning("YouTube asked for a pause; waiting %.0fs", blocked_wait)
-                time.sleep(blocked_wait)
-                files = (downloader or _download)(item, folder, max_bytes)
-        except download.DownloadError as exc:
-            log.warning("skipping %s: %s", item.title[:50] or item.id, exc)
-            continue
-        for path in files:
-            records.append({**asdict(item), "file": path.name, "licence": "not checked", "real_footage": "not AI-labelled; not verified by eye"})
-            log.info("got %s (%s, score %.1f)", path.name, item.provider, item.score)
+                log.warning("skipping %s: %s", item.title[:50] or item.id, exc)
+                continue
+            kept = []
+            for path in files:
+                reason = verifier(path) if verifier else None
+                if reason:
+                    log.warning("rejecting %s: %s", item.title[:50] or item.id, reason)
+                    path.unlink(missing_ok=True)
+                    continue
+                kept.append(path)
+            for path in kept:
+                records.append({**asdict(item), "file": path.name, "licence": "not checked", "real_footage": "not AI-labelled; not verified by eye"})
+                log.info("got %s (%s, score %.1f)", path.name, item.provider, item.score)
+        if records:
+            break
     _write_sources(folder, records)
     if not records:
-        raise SourcingError("none of the best search results could be downloaded")
+        raise SourcingError("none of the best search results could be used")
     return records
 
 

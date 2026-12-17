@@ -301,9 +301,10 @@ class LayoutTests(unittest.TestCase):
 
     def test_choose_layout(self):
         self.assertEqual(build.choose_layout("auto", 1080, 1920), "crop")
-        self.assertEqual(build.choose_layout("auto", 1080, 1350), "blur")  # 4:5 inside 9:16 bars
-        self.assertEqual(build.choose_layout("auto", 1920, 1080), "blur")
+        self.assertEqual(build.choose_layout("auto", 1080, 1350), "native")  # keeps its own shape, no blur
+        self.assertEqual(build.choose_layout("auto", 1920, 1080), "native")
         self.assertEqual(build.choose_layout("crop", 1920, 1080), "crop")
+        self.assertEqual(build.choose_layout("blur", 1920, 1080), "blur")  # only when asked for
 
     def test_ffmpeg_cmd_applies_crop_and_skips_overlay_input(self):
         cmd = build.ffmpeg_cmd(Path("a.mp4"), Path("o.mp4"), 0, 5, "blur", (1080, 1350, 0, 285), overlay=False)
@@ -354,7 +355,7 @@ class BarCropTests(unittest.TestCase):
             video = tmp_path / "bars.mp4"
             make_barred_video(video)
             out = tmp_path / "out" / "video.mp4"
-            decided = build.build_video(video, out, 0.0, 2.0, "", [], "auto", overlays=False)
+            decided = build.build_video(video, out, 0.0, 2.0, "", [], "blur", overlays=False)
             self.assertEqual(decided["layout"], "blur")
             self.assertIsNotNone(decided["crop"])
             info = build.probe(out)

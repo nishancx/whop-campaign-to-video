@@ -46,7 +46,7 @@ def route(spec: CampaignSpec) -> RouteResult:
     if spec.thin_brief:
         result.blockers.append("brief is too thin to follow safely")
     if archetype == "sound_edit":
-        result.warnings.append("add the official sound inside the posting app; the file keeps its original audio")
+        result.warnings.append("add the official sound inside the posting app and set the original sound to zero")
     if archetype == "official_clip" and not spec.footage_links:
         result.warnings.append("no footage link found; supply footage with --footage")
     if spec.ai_policy == "banned":

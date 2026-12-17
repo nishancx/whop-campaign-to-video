@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import energy, sourcing
+from . import build, energy, guidelines, sourcing
 from .llm import LLMClient, LLMError, ask_json, parse_json_object
 from .models import CampaignSpec, Segment, VideoPlan
 
@@ -19,6 +19,30 @@ HOOK_WORDS = {
     "million", "billion", "mistake", "truth", "actually", "free", "first", "only",
 }
 DEFAULT_TARGET = 25.0
+
+
+def plan_rules(spec: CampaignSpec, archetype: str, story_wanted: bool, guidelines_path: Optional[Path] = None) -> guidelines.Rules:
+    """The first thing the plan step does: turn the house guidelines and the brief into the rules for this video.
+    Everything after this (sourcing, the montage, the build, the checks) follows these rules."""
+    return guidelines.resolve(spec, archetype, story_wanted, guidelines.load(guidelines_path))
+
+
+def decide_layout(rules: guidelines.Rules, frame_w: int, frame_h: int, requested: str = "auto") -> Tuple[str, Tuple[int, int]]:
+    """The layout and picture size, decided here and not in the build. A command-line choice wins. Otherwise a
+    near-vertical source fills the frame and any other shape keeps its own shape. Blur only if the rules allow it."""
+    layout_rules = rules.layout
+    explicit = requested in guidelines.SHAPES
+    if explicit:
+        layout = requested
+    elif frame_h and frame_w / frame_h <= build.NARROW_ASPECT:
+        layout = "crop"
+    else:
+        layout = layout_rules.get("shape", "native")
+    if layout == "blur" and not explicit and not layout_rules.get("blur", False):
+        layout = "native"  # the guidelines say no blur on wide footage
+    if layout == "native":
+        return layout, build.native_canvas(frame_w, frame_h, int(layout_rules.get("max_width") or build.MAX_NATIVE_WIDTH))
+    return layout, (build.WIDTH, build.HEIGHT)
 
 
 def load_transcript(path: Path) -> List[Segment]:

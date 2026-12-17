@@ -17,7 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import cli, download, extract, ingest, lyrics, montage, pick, reach, sourcing, transcribe
+from . import cli, download, extract, guidelines, ingest, lyrics, montage, pick, reach, sourcing, stories, transcribe
+from . import plan as planner
 from .llm import build_client
 from .models import CampaignSpec
 from .route import route
@@ -186,37 +187,74 @@ def montage_wanted(args: Any, spec: CampaignSpec, archetype: str) -> bool:
     return archetype == "sound_edit" and not spec.footage_links and not args.footage_dir and not args.no_find
 
 
-def _montage_sources(args: Any, spec: CampaignSpec, folder: Path, llm: Any, used: Optional[set] = None) -> List[pick.Clip]:
-    """Long videos to cut a montage from. Ones not used before come first; if there are none, search for new ones."""
-    used = used or set()
+def _subtitle_verifier(cache: Path, notes: List[str]) -> Any:
+    """A check for sourcing: reject a download that has subtitles burned into the picture (a rule from the guidelines)."""
+    from . import ocr
 
-    def long_clips(unused_only: bool) -> List[pick.Clip]:
-        return [c for c in pick.scan_clips(folder) if c.duration >= sourcing.MONTAGE_MIN_SECONDS and not (unused_only and c.key in used)]
+    def verify(path: Path) -> Optional[str]:
+        found, detail = ocr.burned_subtitles(path, cache=cache)
+        if found is None:
+            if not any("subtitle check" in n for n in notes):
+                notes.append(f"the subtitle check could not run ({detail}); look at the source for burned-in subtitles")
+            return None
+        return f"subtitles are burned into the picture ({detail})" if found else None
 
-    clips = long_clips(True)
-    if not clips and not args.no_find:
-        known = set()
+    return verify
+
+
+def _story_source(
+    args: Any, spec: CampaignSpec, rules: Any, folder: Path, llm: Any, notes: List[str], max_titles: int = 6
+) -> Optional[Tuple[pick.Clip, Dict[str, Any], Dict[str, Any]]]:
+    """One movie or TV series, and a long compilation of it. The plan's rules decide what is acceptable.
+    Returns (clip, story plan, source record), or None when no title gave a usable source."""
+    used_titles = stories.load_used(args.cache, spec.campaign_id)
+    known = set()
+    try:
+        known = {str(r.get("id")) for r in json.loads((folder / "sources.json").read_text(encoding="utf-8"))}
+    except (OSError, json.JSONDecodeError):
+        pass
+    print("      choosing one movie or TV series for the story", flush=True)
+    works = stories.discover_works(spec, sourcing.matching_themes(spec), used_titles)
+    if not works:
+        log.warning("no film or TV titles could be found for this brief")
+        return None
+    verifier = _subtitle_verifier(args.cache, notes) if rules.source.get("no_burned_subtitles") else None
+    max_bytes = min(args.max_mb, sourcing.DEFAULT_MAX_BYTES // (1024 * 1024)) * 1024 * 1024
+    for work in works[:max_titles]:
+        print(f"      trying {work.kind}: {work.title}", flush=True)
         try:
-            known = {str(r.get("id")) for r in json.loads((folder / "sources.json").read_text(encoding="utf-8"))}
-        except (OSError, json.JSONDecodeError):
-            pass
-        queries = [q.strip() for q in args.queries.split(";") if q.strip()] if args.queries else None
-        print("      searching for a long English-language compilation to cut the story from", flush=True)
-        try:
-            sourcing.find_footage(
-                spec, folder, max(args.count, 1), llm=llm, queries=queries, used=known, montage=True,
-                max_bytes=min(args.max_mb, sourcing.DEFAULT_MAX_BYTES // (1024 * 1024)) * 1024 * 1024, per_query=args.find_per_query,
+            records = sourcing.find_footage(
+                spec, folder, 1, llm=llm, used=known, montage=True, rules=rules.source, work=work, verifier=verifier,
+                max_bytes=max_bytes, per_query=args.find_per_query,
             )
         except sourcing.SourcingError as exc:
-            log.warning("%s", exc)
-        clips = long_clips(True) or long_clips(False)  # reuse an old source only when nothing new could be found
-    clips.sort(key=lambda c: abs(c.duration - sourcing.MONTAGE_IDEAL_SECONDS))
-    return clips
+            log.warning("%s: %s", work.title, exc)
+            continue
+        record = records[0]
+        clip = next((c for c in pick.scan_clips(folder) if c.path.name == record["file"]), None)
+        if clip is None:
+            continue
+        stories.save_used(args.cache, spec.campaign_id, used_titles | {work.title.lower()})
+        story = {
+            "work": work.title, "kind": work.kind, "source_title": record.get("title"), "source_url": record.get("url"),
+            "source_matches_work": stories.title_matches(str(record.get("title") or ""), work.title),
+            "source_height": record.get("height") or None,
+        }
+        return clip, story, record
+    return None
 
 
 def run_montage(args: Any, spec: CampaignSpec, raw: Dict[str, Any], url: str, llm: Any, folder: Path, started: float) -> int:
     total = 5
-    _step(3, total, "Getting the song's lyrics and a long video to cut the story from")
+    _step(3, total, "Planning the story, finding the song's lyrics and one movie or series to cut it from")
+    # The plan step comes first: it turns the guidelines and the brief into rules. Everything below follows them.
+    try:
+        rules = planner.plan_rules(spec, "sound_edit", True, getattr(args, "guidelines", None))
+    except guidelines.GuidelineError as exc:
+        log.error("%s", exc)
+        return EXIT_INGEST
+    for line in rules.applied:
+        print(f"      rule: {line}", flush=True)
     lyric: Optional[lyrics.Lyrics] = None
     try:
         lyric = lyrics.get_lyrics(spec, args.cache, args.whisper_model, args.song_seconds, args.lyrics_file)
@@ -225,57 +263,72 @@ def run_montage(args: Any, spec: CampaignSpec, raw: Dict[str, Any], url: str, ll
         log.warning("no lyric captions: %s", exc)
     length = lyric.length if lyric else args.song_seconds
     length = max(length, (spec.min_len or 0.0) + 1.0)
-    used = pick.load_used(args.cache, spec.campaign_id)
-    clips = _montage_sources(args, spec, folder, llm, used)
-    chosen = clips[: max(args.count, 1)]
-    if not chosen:
-        print("\nNo long video was found to cut a story from. Put a compilation in this folder, or pass --queries:")
+    shots = int(args.shots or rules.story.get("shots") or 8)
+    notes: List[str] = []
+    found = None if args.no_find else _story_source(args, spec, rules, folder, llm, notes)
+    if found is None:
+        print("\nNo single movie or TV series gave a usable source (English, 1080p or better, no burned-in subtitles).")
+        print("Put one long video of a single title in this folder, or pass --queries:")
         print(f"  {folder}")
         return EXIT_NO_FOOTAGE
-    print(f"      {len(clips)} long video(s) found, using {len(chosen)}", flush=True)
+    clip, story, record = found
+    print(f"      {story['kind']}: {story['work']} - {clip.path.name} ({clip.duration:.0f}s)", flush=True)
 
     _step(4, total, "Cutting the story and building the video")
     made: List[Made] = []
     ready = args.out / "ready"
     base_name = f"{slugify(spec.name)}-{spec.campaign_id[:8]}"
     parser = cli._parser()
-    for index, clip in enumerate(chosen, 1):
-        print(f"      {clip.path.name} ({clip.duration:.0f}s): {args.shots} shots in time order", flush=True)
-        work = args.out / "work" / spec.campaign_id / f"{index}-{slugify(clip.path.stem, 30)}"
-        work.mkdir(parents=True, exist_ok=True)
-        song = None
-        if lyric and lyric.audio and not args.silent:
-            try:
-                song = lyrics.song_clip(lyric.audio, lyric.window_start, length, work / "song.m4a")
-            except lyrics.LyricsError as exc:
-                log.warning("the video will be silent: %s", exc)
+    index = 1
+    work = args.out / "work" / spec.campaign_id / f"{index}-{slugify(clip.path.stem, 30)}"
+    work.mkdir(parents=True, exist_ok=True)
+    song = None
+    if lyric and lyric.audio and rules.audio.get("song_audio", True) and not args.silent:
         try:
-            story, picks = montage.make_story_clip(clip.path, work / "story.mp4", length, args.shots, audio=song)
-        except montage.MontageError as exc:
-            log.warning("no montage from %s: %s", clip.path.name, exc)
-            continue
-        build_args = ["make-video", url, "--footage", str(story), "--cache", str(args.cache), "--out", str(work), "--flat-out"]
-        if lyric:
-            (work / "lyrics.json").write_text(lyric.to_json(), encoding="utf-8")
-            build_args += ["--transcript", str(work / "lyrics.json"), "--lyrics"]
-        if llm is not None:
-            build_args += ["--llm"]
-            if args.llm_provider:
-                build_args += ["--llm-provider", args.llm_provider]
-        build_args += _passthrough(args)
-        code = cli.make_video(parser.parse_args(build_args), preloaded=(raw, spec))
-        used.add(clip.key)
-        if not (work / "video.mp4").is_file():
-            log.warning("no video came from %s (exit code %s)", clip.path.name, code)
-            continue
-        notes = [f"a story of {len(picks)} shots in time order, cut from the compilation named below"]
-        notes += lyric.notes if lyric else ["no lyric captions were made; add them by hand if the brief wants lyrics"]
-        if song:
-            notes.append("the song's audio is in the file, cut at the end of a sung line. In the posting app pick the official sound and set the original sound to zero, so only one song plays")
-        else:
-            notes.append("the file is silent: add the official sound in the posting app")
-        made.append(_deliver(work, ready, f"{base_name}-{index}", spec, sourcing.source_for(clip.path.parent, clip.path.name), notes))
+            song = lyrics.song_clip(lyric.audio, lyric.window_start, length, work / "song.m4a", float(rules.audio.get("fade_out_seconds", 0.4)))
+        except lyrics.LyricsError as exc:
+            log.warning("the video will be silent: %s", exc)
+    print(f"      {shots} shots in time order from {story['work']}", flush=True)
+    try:
+        storyclip, picks = montage.make_story_clip(clip.path, work / "story.mp4", length, shots, audio=song, crf=int(rules.quality.get("crf", 17)))
+    except montage.MontageError as exc:
+        log.warning("no montage from %s: %s", clip.path.name, exc)
+        pick.save_used(args.cache, spec.campaign_id, pick.load_used(args.cache, spec.campaign_id) | {clip.key})
+        return _finish(args, made, started)
+    arc = rules.story.get("arc") or []
+    # the first shot opens the arc and the last closes it
+    story["beats"] = [
+        {"shot": i + 1, "role": arc[round(i * (len(arc) - 1) / max(len(picks) - 1, 1))] if arc else "", "start": p.start, "length": p.length}
+        for i, p in enumerate(picks)
+    ]
+    (work / "rules.json").write_text(json.dumps(rules.to_dict(), indent=2), encoding="utf-8")
+    (work / "story.json").write_text(json.dumps(story, indent=2, ensure_ascii=False), encoding="utf-8")
+    build_args = ["make-video", url, "--footage", str(storyclip), "--cache", str(args.cache), "--out", str(work), "--flat-out",
+                  "--rules", str(work / "rules.json"), "--story", str(work / "story.json")]
+    if lyric:
+        (work / "lyrics.json").write_text(lyric.to_json(), encoding="utf-8")
+        build_args += ["--transcript", str(work / "lyrics.json"), "--lyrics"]
+    if llm is not None:
+        build_args += ["--llm"]
+        if args.llm_provider:
+            build_args += ["--llm-provider", args.llm_provider]
+    build_args += _passthrough(args)
+    code = cli.make_video(parser.parse_args(build_args), preloaded=(raw, spec))
+    used = pick.load_used(args.cache, spec.campaign_id)
+    used.add(clip.key)
     pick.save_used(args.cache, spec.campaign_id, used)
+    if not (work / "video.mp4").is_file():
+        log.warning("no video came from %s (exit code %s)", clip.path.name, code)
+        return _finish(args, made, started)
+    how = [f"a story of {len(picks)} shots in time order, all from one {story['kind']}: {story['work']}"]
+    how += [f"  shot {b['shot']}: {b['role']}" for b in story["beats"]]
+    how += lyric.notes if lyric else ["no lyric captions were made; add them by hand if the brief wants lyrics"]
+    how.append(
+        "the song's audio is in the file, cut at the end of a sung line. In the posting app pick the official sound and set the original sound to zero, so only one song plays"
+        if song else "the file is silent: add the official sound in the posting app"
+    )
+    how += notes + [f"guideline: {line}" for line in rules.applied]
+    made.append(_deliver(work, ready, f"{base_name}-{index}", spec, record, how))
     return _finish(args, made, started)
 
 
