@@ -220,6 +220,21 @@ def _caption_examples(text: str) -> List[str]:
     return _dedupe(found)[:5]
 
 
+def _hook_examples(text: str) -> List[str]:
+    """Quoted sample hooks. A line that mentions a hook opens a window of the next few lines."""
+    found: List[str] = []
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if not re.search(r"\bhooks?\b", line, re.I):
+            continue
+        for near in lines[i : i + 8]:
+            for quote in re.findall(r"[“\"]([^”\"\n]{8,90})[”\"]", near):
+                words = quote.split()
+                if 3 <= len(words) <= 12 and "@" not in quote and "#" not in quote:
+                    found.append(quote.strip())
+    return _dedupe(found)[:6]
+
+
 def _likes_per_thousand(text: str) -> Optional[float]:
     """'10 likes per 1,000 views' means a 1% engagement floor."""
     match = re.search(r"(\d+(?:\.\d+)?)\s*(?:\+\s*)?likes per 1,?000 views", text, re.I)
@@ -338,6 +353,7 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         banned_words=_dedupe(banned + forbidden_tags),
         caption_keywords=_caption_keywords(text),
         caption_examples=_caption_examples(text),
+        hook_examples=_hook_examples(text),
         footage_has_text=bool(
             re.search(
                 r"clips? with text|text clips|with text overlays?|already (?:has|have|includes?|contains?) text|burned[- ]in (?:text|captions)",

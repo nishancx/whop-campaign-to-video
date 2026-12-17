@@ -104,7 +104,7 @@ class BurnedTextTests(unittest.TestCase):
         p = plan.deterministic_plan(spec, "official_clip", [], 20.0)
         self.assertTrue(p.overlays)
         self.assertEqual(p.hook_text, "what a night for the show")
-        self.assertTrue(any("not from speech" in n for n in p.notes))
+        self.assertTrue(any("hook comes from the brief's example caption" in n for n in p.notes))
 
     def test_speech_hook_wins_when_present(self):
         spec = spec_from(COUNTDOWN_TEXT)
@@ -178,6 +178,93 @@ class BriefParsingTests(unittest.TestCase):
     def test_manual_review_lists_do_items(self):
         spec = self.spec("5. The watermark must be visible for the entire clip.")
         self.assertTrue(any(i.startswith("Do: ") and "watermark" in i for i in qa.manual_review(spec)))
+
+
+class HookFallbackTests(unittest.TestCase):
+    def named(self, name, **kw):
+        return CampaignSpec(name=name, **kw)
+
+    def test_subject_is_a_short_label_not_the_campaign_title(self):
+        cases = {
+            "Clip Pro Pickleball: CNPL Rallies & Highlights": "CNPL",
+            "Beast Games": "Beast Games",
+            "The Weeknd x GTA VI": "The Weeknd",
+            "Countdown NYE '26 | Repository Edits + Reposts": "Countdown NYE '26",
+            "Jason Wojo Clipping | Coach & Mentor | Viral Clips": "Jason Wojo",
+            "StoneWards Clipping": "StoneWards",
+        }
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(plan.subject_from_spec(self.named(name)), expected)
+
+    def test_brand_keyword_wins(self):
+        self.assertEqual(plan.subject_from_spec(self.named("Anything", caption_keywords=["Boxabl", "Casita"])), "Boxabl")
+
+    def test_templates_follow_the_niche(self):
+        sports = plan.descriptive_hooks(self.named("Clip Pro Pickleball: CNPL Rallies & Highlights"))
+        self.assertEqual(sports[0], "CNPL highlight worth watching")
+        music = plan.descriptive_hooks(self.named("Ordley Song Edits", sound_required=True))
+        self.assertTrue(music[0].startswith("Ordley"))
+        self.assertEqual(plan.descriptive_hooks(self.named("Beast Games"))[0], "Best moment from Beast Games")
+        self.assertEqual(plan.descriptive_hooks(self.named("")), ["Watch this", "Best moment", "Don't skip this"])
+
+    def test_hooks_never_promise_more_than_the_clip_shows(self):
+        banned = ("you won't believe", "wait for it", "shocking", "insane")
+        for name in ("Beast Games", "CNPL: Rallies", "The Weeknd x GTA VI", ""):
+            for hook in plan.descriptive_hooks(self.named(name)):
+                self.assertFalse(any(b in hook.lower() for b in banned), hook)
+
+    def test_plan_without_speech_uses_template_not_campaign_title(self):
+        spec = CampaignSpec(name="Clip Pro Pickleball: CNPL Rallies & Highlights", allowed_formats=["clipping"])
+        p = plan.deterministic_plan(spec, "official_clip", [], 23.5)
+        self.assertEqual(p.hook_text, "CNPL highlight worth watching")
+        self.assertNotIn("Clip Pro Pickleball", p.hook_text)
+        self.assertTrue(any("descriptive template" in n for n in p.notes))
+        self.assertGreaterEqual(len(p.hook_variants), 3)
+        self.assertEqual(p.hook_variants[0], p.hook_text)
+
+    def test_variants_include_brief_examples_but_default_stays_honest(self):
+        spec = CampaignSpec(name="Beast Games", hook_examples=["Nobody talks about this anymore", "The moment he realized"])
+        p = plan.deterministic_plan(spec, "official_clip", [], 20.0)
+        self.assertEqual(p.hook_text, "Best moment from Beast Games")
+        self.assertIn("The moment he realized", p.hook_variants)
+        self.assertEqual(len(p.hook_variants), len({v.lower() for v in p.hook_variants}))
+
+    def test_speech_and_short_example_caption_still_win(self):
+        spec = CampaignSpec(name="Beast Games", caption_examples=["what a night for the show"])
+        self.assertEqual(plan.deterministic_plan(spec, "official_clip", [], 20.0).hook_text, "what a night for the show")
+        segs = [Segment(0, 20, "The biggest moment of the night happened here.")]
+        self.assertTrue(plan.deterministic_plan(spec, "official_clip", segs, 20.0).hook_text.startswith("The biggest"))
+
+    def test_long_example_caption_is_not_used_as_a_hook(self):
+        spec = CampaignSpec(name="Beast Games", caption_examples=["he almost lost it all on the very last second of the game"])
+        self.assertEqual(plan.deterministic_plan(spec, "official_clip", [], 20.0).hook_text, "Best moment from Beast Games")
+
+    def test_overlays_off_still_draws_no_hook(self):
+        spec = CampaignSpec(name="Beast Games", footage_has_text=True)
+        p = plan.deterministic_plan(spec, "official_clip", [], 20.0)
+        self.assertEqual((p.overlays, p.hook_text, p.hook_variants), (False, "", []))
+
+
+class HookExampleExtractionTests(unittest.TestCase):
+    def test_quotes_near_a_hook_heading(self):
+        text = (
+            "Hooks & Captions You Can Use\n"
+            "\u201cI gave Revana one photo of my room. Watch the window.\u201d\n"
+            "\u201cWhich city should I turn into a floating island next?\u201d\n"
+            "Strong Hook (First 1\u20133 Seconds)\nExamples:\n\u201cNobody talks about this\u2026\u201d\n"
+            "Unrelated line with \u201cthis quote is far from any hook line at all here\u201d\n"
+        )
+        spec = spec_from(text)
+        self.assertIn("Which city should I turn into a floating island next?", spec.hook_examples)
+        self.assertIn("Nobody talks about this\u2026", spec.hook_examples)
+
+    def test_quotes_with_handles_or_hashtags_are_skipped(self):
+        spec = spec_from('Hook ideas:\n"oh we will so be there @brand"\n"tag a friend #nye party now"')
+        self.assertEqual(spec.hook_examples, [])
+
+    def test_no_hook_heading_no_examples(self):
+        self.assertEqual(spec_from('Say "this is a quote with words" anywhere').hook_examples, [])
 
 
 class LayoutTests(unittest.TestCase):

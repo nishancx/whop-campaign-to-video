@@ -130,6 +130,51 @@ def build_caption(spec: CampaignSpec, body: str) -> str:
     return "\n".join(lines)
 
 
+_GENERIC_NAME_WORDS = {
+    "clip", "clips", "clipping", "campaign", "official", "edits", "edit", "repost", "reposts", "repository",
+    "slideshow", "slideshows", "ugc", "viral", "kliping",
+}
+_SPORTS = re.compile(r"\b(?:sports?|match|rallies|rally|highlights?|league|game|goal|pickleball|football|soccer)\b", re.I)
+_MUSIC = re.compile(r"\b(?:music|song|sound|track|album|single|remix|lyrics?)\b", re.I)
+
+
+def subject_from_spec(spec: CampaignSpec) -> str:
+    """A short, honest label for what the clip is about: a brand, show or league name."""
+    if spec.caption_keywords:
+        return spec.caption_keywords[0]
+    after_colon = re.search(r":\s*([A-Z]{3,})\b", spec.name)
+    if after_colon:
+        return after_colon.group(1)
+    head = re.split(r"[:|\-–—]|\bx\b", spec.name)[0]
+    words = [w for w in re.findall(r"[\w'’]+", head) if w.lower() not in _GENERIC_NAME_WORDS]
+    return " ".join(words[:3]).strip()
+
+
+def descriptive_hooks(spec: CampaignSpec) -> List[str]:
+    """Plain, true hooks for footage with no speech. They describe the clip and promise nothing extra."""
+    subject = subject_from_spec(spec)
+    if not subject:
+        return ["Watch this", "Best moment", "Don't skip this"]
+    context = f"{spec.name} {' '.join(spec.allowed_formats)}"
+    if _SPORTS.search(context):
+        templates = ["{s} highlight worth watching", "Best moment from {s}", "{s}: watch this play"]
+    elif _MUSIC.search(context) or spec.sound_required:
+        templates = ["{s} on repeat", "The moment {s} hits", "{s}: turn it up"]
+    else:
+        templates = ["Best moment from {s}", "{s}: watch this", "A {s} moment to remember"]
+    return [t.format(s=subject) for t in templates]
+
+
+def _dedupe_text(items: List[str]) -> List[str]:
+    seen = set()
+    out = []
+    for item in items:
+        if item and item.lower() not in seen:
+            seen.add(item.lower())
+            out.append(item)
+    return out
+
+
 def has_burned_text(spec: CampaignSpec, footage: Optional[Path]) -> bool:
     """True when the provided clips already carry on-screen text (the brief or the file name says so)."""
     name = re.sub(r"[_\-.]", " ", footage.stem.lower()) if footage else ""
@@ -175,10 +220,15 @@ def deterministic_plan(
     notes: List[str] = []
     if not segments:
         notes.append("no usable speech: used the start of the file")
+    variants: List[str] = []
     if draw:
-        hook = speech_hook or (hook_from_text(example) if example else "") or hook_from_text(spec.name, 6)
+        templates = descriptive_hooks(spec)
+        example_hook = hook_from_text(example) if example and len(example.split()) <= 9 else ""
+        hook = speech_hook or example_hook or templates[0]
         if not speech_hook:
-            notes.append("hook taken from the brief's example caption or campaign name, not from speech")
+            source = "the brief's example caption" if example_hook else "a descriptive template"
+            notes.append(f"no usable speech: hook comes from {source}")
+        variants = _dedupe_text([hook] + templates + spec.hook_examples[:2])
     else:
         hook = ""
         notes.append("footage already has on-screen text: no hook or caption overlays drawn")
@@ -188,7 +238,7 @@ def deterministic_plan(
         start=round(start, 2),
         end=round(end, 2),
         hook_text=hook,
-        hook_variants=[hook] if hook else [],
+        hook_variants=variants,
         caption_body=ensure_keywords(spec, body) if body or spec.caption_keywords else "",
         overlays=draw,
         source="deterministic",

@@ -63,6 +63,7 @@ class CampaignSpec:
     engagement_floor: Optional[float] = None
     # hooks
     hook_rules: List[str] = field(default_factory=list)
+    hook_examples: List[str] = field(default_factory=list)  # quoted sample hooks from the brief
     # flags
     needs_face: bool = False
     needs_app_access: bool = False
