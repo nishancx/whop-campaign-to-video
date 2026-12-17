@@ -577,6 +577,20 @@ class FindFootageTests(unittest.TestCase):
         self.assertTrue(any("360p" in line for line in logs.output))
         self.assertIn("not verified", records[0]["real_footage"])
 
+    def test_a_temporary_youtube_block_is_waited_out_once(self):
+        calls = []
+
+        def downloader(item, folder, max_bytes):
+            calls.append(item.id)
+            if len(calls) == 1:
+                raise download.DownloadError("yt-dlp failed: Sign in to confirm you're not a bot")
+            return [self.touch(folder / "a.mp4")]
+
+        with mock.patch.object(sourcing.time, "sleep") as sleep, self.assertLogs("campaign_to_video.sourcing", level="WARNING"):
+            records = sourcing.find_footage(spec(), self.folder, 1, searcher=lambda q, p, n: [found(vid="a")], downloader=downloader, blocked_wait=7)
+        self.assertEqual((calls, len(records)), (["a", "a"], 1))
+        sleep.assert_called_once_with(7)
+
     def touch(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"x")

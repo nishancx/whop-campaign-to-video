@@ -548,6 +548,7 @@ def find_footage(
     searcher: Optional[Callable[[List[str], Optional[List[str]], int], List[Found]]] = None,
     downloader: Optional[Callable[[Found, Path, int], List[Path]]] = None,
     inspector: Optional[Callable[[Found], Found]] = None,
+    blocked_wait: float = 45.0,
 ) -> List[Dict[str, Any]]:
     """Search, rank and download up to `count` clips into `folder`. Returns a record for each file saved."""
     if not queries:
@@ -579,7 +580,15 @@ def find_footage(
                 log.warning("skipping %s: only %dp, the briefs reject blurry footage", item.title[:50] or item.id, item.height)
                 continue
         try:
-            files = (downloader or _download)(item, folder, max_bytes)
+            try:
+                files = (downloader or _download)(item, folder, max_bytes)
+            except download.DownloadError as exc:
+                if "not a bot" not in str(exc) or not blocked_wait:
+                    raise
+                # YouTube rate-limits bursts of requests. Wait, then try the same video once more.
+                log.warning("YouTube asked for a pause; waiting %.0fs", blocked_wait)
+                time.sleep(blocked_wait)
+                files = (downloader or _download)(item, folder, max_bytes)
         except download.DownloadError as exc:
             log.warning("skipping %s: %s", item.title[:50] or item.id, exc)
             continue
