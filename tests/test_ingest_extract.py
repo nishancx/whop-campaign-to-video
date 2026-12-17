@@ -205,8 +205,43 @@ class RealBriefTests(unittest.TestCase):
         self.assertTrue(self.spec.hashtags_last)
 
     def test_rejection_rules(self):
-        self.assertEqual(len(self.spec.rejection_rules), 3)
-        self.assertTrue(self.spec.rejection_rules[0].startswith("Political angles"))
+        # three ❌ lines plus the plain "No AI voiceovers" line
+        self.assertEqual(len(self.spec.rejection_rules), 4)
+        self.assertTrue(any(r.startswith("Political angles") for r in self.spec.rejection_rules))
+
+
+class FalsePositiveTests(unittest.TestCase):
+    def spec_for(self, guidelines, **extra):
+        raw = ingest.normalise_campaign(DETAIL)
+        raw["guidelines"] = guidelines
+        raw.update(extra)
+        return extract.extract_heuristic(raw)
+
+    def test_negated_hashtag_is_banned_not_required(self):
+        spec = self.spec_for("No #Ad. Keep the caption short.\nCaption must include #Show")
+        self.assertNotIn("#Ad", spec.disclosure)
+        self.assertNotIn("#Ad", spec.required_hashtags)
+        self.assertIn("#Ad", spec.banned_words)
+        self.assertIn("#Show", spec.required_hashtags)
+
+    def test_creator_handles_in_samples_are_not_tags(self):
+        text = "Sample: @somecreator (TikTok) 500K views\nTag @brand in every caption\nTag him @friend. Not required."
+        spec = self.spec_for(text)
+        self.assertEqual(spec.tags, ["brand"])
+
+    def test_structured_mentions_win(self):
+        spec = self.spec_for("See @other for samples", mentions=["BRAND"])
+        self.assertEqual(spec.tags, ["BRAND"])
+
+    def test_youtube_links_with_different_ids_are_kept(self):
+        text = "https://www.youtube.com/watch?v=AAA&t=1s https://www.youtube.com/watch?v=BBB https://www.youtube.com/watch?v=AAA"
+        spec = self.spec_for(text)
+        self.assertEqual(len([u for u in spec.footage_links if "youtube" in u]), 2)
+
+    def test_rejection_markers_and_plain_no_lines(self):
+        spec = self.spec_for("⚠️ NO STORY BOOSTING\n❌ Reposting another creator's video\nNo spamming the same clip across accounts")
+        self.assertEqual(len(spec.rejection_rules), 3)
+        self.assertTrue(spec.rejection_rules[0].startswith("NO STORY"))
 
 
 class ParseJsonTests(unittest.TestCase):

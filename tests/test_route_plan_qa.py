@@ -147,6 +147,11 @@ class QATests(unittest.TestCase):
         self.assertTrue(any("approved footage folder" in i for i in items))
         self.assertIn("manual_review", qa.summarise([], s))
 
+    def test_banned_hashtag_is_caught(self):
+        s = spec(banned_words=["#Ad"])
+        p = self.good_plan()  # caption contains #Ad
+        self.assertIn("banned_words", self.names_failed(p, {"width": 1080, "height": 1920, "duration": 20}, s))
+
     def test_missing_hook(self):
         p = self.good_plan()
         p.hook_text = " "

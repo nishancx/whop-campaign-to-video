@@ -73,7 +73,8 @@ def run_checks(
     checks.append(Check("tag_mentions", not missing_mentions, ", ".join(missing_mentions) or "all present"))
 
     visible = f"{caption} {plan.hook_text}"
-    hits = [b for b in spec.banned_words if re.search(rf"\b{re.escape(b)}\b", visible, re.I)]
+    # Lookarounds, not \b, so banned hashtags such as "#Ad" match too.
+    hits = [b for b in spec.banned_words if re.search(rf"(?<!\w){re.escape(b)}(?!\w)", visible, re.I)]
     checks.append(Check("banned_words", not hits, ", ".join(hits) or "none"))
     checks.append(Check("caption_length", len(caption) <= MAX_CAPTION, f"{len(caption)} chars"))
 

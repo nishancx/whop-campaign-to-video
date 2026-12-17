@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import re
 from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs, urlparse
 
 from .llm import LLMClient, LLMError, parse_json_object
 from .models import CampaignSpec
@@ -82,18 +83,54 @@ def _ai_policy(text: str) -> Optional[str]:
     return None
 
 
+def _required_mentions(raw: Dict[str, Any], text: str) -> List[str]:
+    """Handles the caption must tag. Prefer the structured rule, else read 'tag @x' lines."""
+    structured = [m for m in (raw.get("mentions") or []) if m]
+    if structured:
+        return _dedupe(structured)
+    found: List[str] = []
+    for line in text.splitlines():
+        if not re.search(r"\b(?:tag|mention)\b", line, re.I):
+            continue
+        if re.search(r"not required|optional|feel free", line, re.I):
+            continue
+        found += [m.rstrip(".") for m in re.findall(r"(?<![\w.])@([A-Za-z0-9_.]{2,30})", line)]
+    return _dedupe(found)
+
+
+def _footage_key(url: str) -> str:
+    """Identify a link by path, keeping only the video id so share parameters do not split it."""
+    parsed = urlparse(url)
+    video = parse_qs(parsed.query).get("v", [""])[0]
+    return f"{parsed.netloc}{parsed.path}?v={video}" if video else f"{parsed.netloc}{parsed.path}"
+
+
+def _rejection_rules(text: str) -> List[str]:
+    out = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if re.match(r"^[❌🚫⚠]", stripped):
+            out.append(re.sub(r"^[❌🚫⚠️\s]+", "", stripped).strip())
+        elif re.match(r"^No [A-Za-z]", stripped) and 10 < len(stripped) < 200:
+            out.append(stripped)
+    return _dedupe([r for r in out if r])[:25]
+
+
 def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
     brief_text = "\n".join([raw.get("description") or "", raw.get("guidelines") or ""])
     docs = list((raw.get("docs") or {}).values())
     text = "\n".join([brief_text] + docs)
     payout = raw.get("payout") or {}
 
-    hashtags = _dedupe(re.findall(r"#[A-Za-z0-9_]+", text))
+    # A hashtag after "No" or "do not use" is forbidden, not required ("No #Ad").
+    forbidden_tags = _dedupe(
+        re.findall(r"(?:\bno|\bnever(?: use)?|\bdo not (?:use|add|include)|\bdon'?t (?:use|add|include))\s+(#[A-Za-z0-9_]+)", text, re.I)
+    )
+    forbidden_lower = {t.lower() for t in forbidden_tags}
+    hashtags = [h for h in _dedupe(re.findall(r"#[A-Za-z0-9_]+", text)) if h.lower() not in forbidden_lower]
     disclosure = [h for h in hashtags if h.lower() in DISCLOSURE_TAGS or h.lower().endswith("partner")]
     required = [h for h in hashtags if h not in disclosure]
-    mentions = _dedupe(
-        [m.rstrip(".") for m in re.findall(r"(?<![\w.])@([A-Za-z0-9_.]{2,30})", text)]
-    )
+    mentions = _required_mentions(raw, text)
 
     min_len = max_len = None
     rng = re.search(r"(\d{1,3})\s*[–\-]\s*(\d{1,3})\s*(?:s\b|sec)", text, re.I)
@@ -120,9 +157,7 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         if say:
             required_text.append(say.group(1).strip())
 
-    rejection_rules = _dedupe(
-        [re.sub(r"^[❌🚫✖️\s]+", "", l).strip() for l in text.splitlines() if re.match(r"^\s*[❌🚫]", l)]
-    )[:25]
+    rejection_rules = _rejection_rules(text)
 
     banned: List[str] = []
     match = re.search(r"banned words[^:\n]*:\s*([^\n]+)", text, re.I)
@@ -140,7 +175,7 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
     seen_links = set()
     for url in list(raw.get("references") or []) + re.findall(r"https?://[^\s)\]\"']+", text):
         url = url.rstrip(".,")
-        key = url.split("?")[0]  # same folder with and without share query
+        key = _footage_key(url)  # same folder with and without share query
         if any(h in url for h in FOOTAGE_HOSTS) and key not in seen_links:
             seen_links.add(key)
             links.append(url)
@@ -167,7 +202,7 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         required_hashtags=required,
         disclosure=disclosure,
         tags=mentions,
-        banned_words=banned,
+        banned_words=_dedupe(banned + forbidden_tags),
         hashtags_last=bool(re.search(r"end (?:every video |your caption |the caption )?with\s+#", text, re.I)),
         no_ai_voice=bool(
             re.search(r"\bno ai[- ](?:voice|voiceover|narration)|ai voiceovers?[^.\n]{0,40}(?:not allowed|banned)", text, re.I)

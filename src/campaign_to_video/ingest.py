@@ -145,6 +145,10 @@ def normalise_campaign(data: Dict[str, Any], url: str = "") -> Dict[str, Any]:
         "content_types": [c.get("name", "") for c in content.get("contentTypes") or []],
         "categories": [c.get("name", "") for c in content.get("contentCategories") or []],
         "references": refs,
+        "mentions": [
+            str(m).lstrip("@")
+            for m in (((cfg.get("rules") or {}).get("caption") or {}).get("mentions") or [])
+        ],
         "payout": {
             "cpm": (first.get("rate") / 100.0) if first.get("rate") is not None else None,
             "min": (first.get("minPayout") / 100.0) if first.get("minPayout") is not None else None,
