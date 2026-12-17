@@ -125,9 +125,17 @@ def normalise_campaign(data: Dict[str, Any], url: str = "") -> Dict[str, Any]:
         for r in (cfg.get("referenceMaterial") or [])
         if r.get("mediaType") == "external" and r.get("url")
     ]
+    for link in ((cfg.get("rules") or {}).get("source") or {}).get("links") or []:
+        if link not in refs:
+            refs.append(link)
     payout_model = _find_key(cfg, "payoutModel") or []
     rates = [p for p in payout_model if isinstance(p, dict)]
-    first = rates[0] if rates else {}
+    # Some campaigns list a rate of 0 for platforms that pay through country tiers.
+    tier_rates = [
+        t for t in ((cfg.get("geoRates") or {}).get("tiers") or []) if isinstance(t, dict)
+    ]
+    priced = [p for p in rates + tier_rates if (p.get("rate") or 0) > 0]
+    first = max(priced, key=lambda p: p["rate"]) if priced else (rates[0] if rates else {})
     return {
         "id": data.get("id", ""),
         "url": url,

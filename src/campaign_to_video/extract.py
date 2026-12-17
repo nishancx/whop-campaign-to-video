@@ -127,9 +127,13 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
 
     formats = _formats(raw.get("content_types") or [])
     links: List[str] = []
+    seen_links = set()
     for url in list(raw.get("references") or []) + re.findall(r"https?://[^\s)\]\"']+", text):
-        if any(h in url for h in FOOTAGE_HOSTS):
-            links.append(url.rstrip(".,"))
+        url = url.rstrip(".,")
+        key = url.split("?")[0]  # same folder with and without share query
+        if any(h in url for h in FOOTAGE_HOSTS) and key not in seen_links:
+            seen_links.add(key)
+            links.append(url)
 
     only_face = bool(formats) and set(formats) <= {"ugc_face"}
     needs_face = only_face or bool(re.search(r"shows? (?:their|your) face|face[- ]to[- ]camera", text, re.I))

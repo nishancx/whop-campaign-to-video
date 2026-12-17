@@ -54,6 +54,19 @@ class IngestTests(unittest.TestCase):
         self.assertEqual(raw["payout"]["max"], 500.0)
         self.assertEqual(len(raw["references"]), 2)
 
+    def test_zero_rate_entries_and_rule_links(self):
+        detail = json.loads(json.dumps(DETAIL))
+        cfg = detail["configuration"]
+        cfg["payoutModel"] = [
+            {"platform": "tiktok", "rate": 0, "minPayout": 100, "maxPayout": 25000},
+            {"platform": "instagram", "rate": 100, "minPayout": 100, "maxPayout": 25000},
+        ]
+        cfg["rules"] = {"source": {"links": ["https://drive.google.com/drive/folders/rule-link"]}}
+        raw = ingest.normalise_campaign(detail)
+        self.assertEqual(raw["payout"]["cpm"], 1.0)
+        self.assertEqual(raw["payout"]["max"], 250.0)
+        self.assertIn("https://drive.google.com/drive/folders/rule-link", raw["references"])
+
     def test_missing_cache_raises(self):
         with self.assertRaises(ingest.IngestError):
             ingest.find_campaign("<html>nothing</html>")
@@ -106,6 +119,14 @@ class ExtractTests(unittest.TestCase):
     def test_required_text_and_footage(self):
         self.assertIn("Example One", self.spec.required_text)
         self.assertTrue(any("drive.google.com" in u for u in self.spec.footage_links))
+
+    def test_footage_links_deduped_by_path(self):
+        raw = dict(
+            self.raw,
+            references=["https://drive.google.com/drive/folders/abc?usp=sharing"],
+            guidelines="Folder: https://drive.google.com/drive/folders/abc",
+        )
+        self.assertEqual(len(extract.extract_heuristic(raw).footage_links), 1)
 
     def test_hook_rules(self):
         self.assertTrue(any("first 2 seconds" in h for h in self.spec.hook_rules))
