@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -201,25 +202,88 @@ def write_overlay(
     return path
 
 
-def ffmpeg_cmd(src: Path, out: Path, start: float, end: float, layout: str = "crop") -> List[str]:
+Crop = Tuple[int, int, int, int]  # width, height, x, y
+
+MIN_CONTENT_FRACTION = 0.4  # ignore a crop that keeps less than this share of the frame
+BAR_SYMMETRY = 8  # pixels; real letterbox bars are centred, dark scenes are not
+NARROW_ASPECT = 0.62  # width/height up to this counts as vertical enough to fill the frame
+
+
+def parse_cropdetect(stderr: str) -> Optional[Crop]:
+    """The last crop box cropdetect printed. With reset=0 it only grows, so the last is the widest."""
+    matches = re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", stderr)
+    if not matches:
+        return None
+    w, h, x, y = (int(v) for v in matches[-1])
+    return w, h, x, y
+
+
+def detect_content_crop(
+    src: Path, start: float, length: float, frame_w: int, frame_h: int, min_saving: float = 0.03
+) -> Optional[Crop]:
+    """Find black bars baked into the picture. Returns a crop box, or None when there is nothing to trim."""
+    cmd = [
+        "ffmpeg", "-hide_banner", "-ss", f"{start:.3f}", "-t", f"{min(length, 6.0):.3f}", "-i", str(src),
+        "-vf", "cropdetect=limit=24:round=2:reset=0", "-an", "-f", "null", "-",
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        log.warning("cropdetect failed for %s, keeping the full frame: %s", src, exc)
+        return None
+    crop = parse_cropdetect(result.stderr)
+    if not crop:
+        return None
+    w, h, x, y = crop
+    if w <= 0 or h <= 0 or x < 0 or y < 0 or x + w > frame_w or y + h > frame_h:
+        return None
+    if w * h >= frame_w * frame_h * (1 - min_saving):
+        return None  # no meaningful bars
+    if w * h < frame_w * frame_h * MIN_CONTENT_FRACTION:
+        return None  # probably a dark scene, not bars
+    if abs(2 * x + w - frame_w) > BAR_SYMMETRY or abs(2 * y + h - frame_h) > BAR_SYMMETRY:
+        return None  # bars are not centred: do not risk cutting real picture
+    return crop
+
+
+def choose_layout(layout: str, content_w: int, content_h: int) -> str:
+    """'auto' fills the frame when the picture is already near 9:16, else fits it over a blurred copy."""
+    if layout != "auto":
+        return layout
+    return "crop" if content_h and content_w / content_h <= NARROW_ASPECT else "blur"
+
+
+def ffmpeg_cmd(
+    src: Path,
+    out: Path,
+    start: float,
+    end: float,
+    layout: str = "crop",
+    crop: Optional[Crop] = None,
+    overlay: bool = True,
+) -> List[str]:
     """Build the ffmpeg command. Run it with cwd set to the overlay directory."""
     length = end - start
+    pre = f"crop={crop[0]}:{crop[1]}:{crop[2]}:{crop[3]}," if crop else ""
     if layout == "blur":
         base = (
-            f"[0:v]split=2[a][b];[a]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
+            f"[0:v]{pre}split=2[a][b];[a]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
             f"crop={WIDTH}:{HEIGHT},boxblur=30:5[bg];[b]scale={WIDTH}:-2[fg];"
             "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[base]"
         )
     else:
         base = (
-            f"[0:v]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
+            f"[0:v]{pre}scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
             f"crop={WIDTH}:{HEIGHT},setsar=1[base]"
         )
-    graph = f"{base};[1:v]format=rgba,fps=30[ov];[base][ov]overlay=0:0:eof_action=pass,format=yuv420p[v]"
+    inputs = ["-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", str(src)]
+    if overlay:
+        inputs += ["-f", "concat", "-safe", "0", "-i", "overlay.txt"]
+        graph = f"{base};[1:v]format=rgba,fps=30[ov];[base][ov]overlay=0:0:eof_action=pass,format=yuv420p[v]"
+    else:
+        graph = f"{base};[base]format=yuv420p[v]"
     return [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", str(src),
-        "-f", "concat", "-safe", "0", "-i", "overlay.txt",
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *inputs,
         "-filter_complex", graph, "-map", "[v]", "-map", "0:a?",
         "-t", f"{length:.3f}", "-r", "30",
         "-c:v", "libx264", "-preset", "medium", "-crf", "20",
@@ -234,16 +298,27 @@ def build_video(
     end: float,
     hook: str,
     segments: List[Segment],
-    layout: str = "crop",
-) -> None:
-    """Render the final MP4 next to its overlay assets."""
+    layout: str = "auto",
+    overlays: bool = True,
+) -> Dict[str, Any]:
+    """Render the final MP4. Returns what it decided: layout used and any bars it trimmed."""
     out = out.resolve()
+    info = probe(src)
+    frame_w, frame_h = int(info["width"]), int(info["height"])
+    crop = detect_content_crop(src, start, end - start, frame_w, frame_h)
+    content_w, content_h = (crop[0], crop[1]) if crop else (frame_w, frame_h)
+    used = choose_layout(layout, content_w, content_h)
     work = out.parent / "overlay"
-    words = words_from_segments(segments, start, end)
-    overlay = write_overlay(work, end - start, hook, caption_events(words))
-    cmd = ffmpeg_cmd(src.resolve(), out, start, end, layout)
+    if overlays:
+        words = words_from_segments(segments, start, end)
+        work = write_overlay(work, end - start, hook, caption_events(words)).parent
+    else:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        work = out.parent
+    cmd = ffmpeg_cmd(src.resolve(), out, start, end, used, crop, overlays)
     try:
-        subprocess.run(cmd, cwd=str(overlay.parent), capture_output=True, text=True, check=True)
+        subprocess.run(cmd, cwd=str(work), capture_output=True, text=True, check=True)
     except (OSError, subprocess.CalledProcessError) as exc:
         stderr = getattr(exc, "stderr", "") or ""
         raise BuildError(f"ffmpeg failed for {src} ({start}-{end}s): {exc} {stderr[:400]}") from exc
+    return {"layout": used, "crop": list(crop) if crop else None, "overlays": overlays}

@@ -62,7 +62,10 @@ def run_checks(
 
     w, h = info.get("width", 0), info.get("height", 0)
     checks.append(Check("aspect_9_16", bool(h) and abs(w / h - 9 / 16) < 0.01, f"{w}x{h}"))
-    checks.append(Check("hook_text_in_first_3s", bool(plan.hook_text.strip()), plan.hook_text[:60]))
+    if plan.overlays:
+        checks.append(Check("hook_text_in_first_3s", bool(plan.hook_text.strip()), plan.hook_text[:60]))
+    else:
+        checks.append(Check("hook_text_in_first_3s", True, "hook is the text already in the footage; not verified"))
 
     caption = plan.caption
     if spec.required_text:

@@ -43,6 +43,10 @@ class CampaignSpec:
     no_other_hashtags: bool = False  # nothing but the disclosure tag may be a hashtag
     # The caption text (not tags) must mention at least one of these, e.g. the brand or product.
     caption_keywords: List[str] = field(default_factory=list)
+    # Example captions from the brief, used when the footage gives us nothing to say.
+    caption_examples: List[str] = field(default_factory=list)
+    # The provided clips already carry on-screen text, so extra overlays would clash.
+    footage_has_text: bool = False
     # content rules
     no_ai_voice: bool = False
     english_only: bool = False
@@ -79,7 +83,8 @@ class VideoPlan:
     hook_variants: List[str] = field(default_factory=list)
     caption_body: str = ""
     caption: str = ""
-    layout: str = "crop"  # "crop" | "blur"
+    layout: str = "auto"  # "auto" | "crop" | "blur"
+    overlays: bool = True  # draw our hook and captions; off when the footage already has text
     source: str = "deterministic"  # "deterministic" | "claude"
     notes: List[str] = field(default_factory=list)
 
@@ -99,3 +104,5 @@ class Segment:
     end: float
     text: str
     words: List[Dict[str, Any]] = field(default_factory=list)
+    no_speech_prob: float = 0.0  # Whisper's chance that this segment is not speech
+    avg_logprob: float = 0.0  # Whisper's confidence; very low values are usually music or noise

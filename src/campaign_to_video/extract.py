@@ -132,6 +132,16 @@ def _caption_keywords(text: str) -> List[str]:
     return _dedupe(words)[:8]
 
 
+def _caption_examples(text: str) -> List[str]:
+    """Sample captions the brief offers, from 'e.g. "..."', 'Example caption: ...' and 'Optional Caption: ...'."""
+    found: List[str] = []
+    for match in re.finditer(r"(?:e\.g\.|example caption:|optional caption:|caption example:)\s*[“\"]?([^”\"\n]{8,160})", text, re.I):
+        sentence = re.split(r",\s*must\b", match.group(1), flags=re.I)[0].strip().rstrip(".,; ")
+        if sentence and "must" not in sentence.lower()[:8]:
+            found.append(sentence)
+    return _dedupe(found)[:5]
+
+
 def _likes_per_thousand(text: str) -> Optional[float]:
     """'10 likes per 1,000 views' means a 1% engagement floor."""
     match = re.search(r"(\d+(?:\.\d+)?)\s*(?:\+\s*)?likes per 1,?000 views", text, re.I)
@@ -245,6 +255,14 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         tags=mentions,
         banned_words=_dedupe(banned + forbidden_tags),
         caption_keywords=_caption_keywords(text),
+        caption_examples=_caption_examples(text),
+        footage_has_text=bool(
+            re.search(
+                r"clips? with text|text clips|with text overlays?|already (?:has|have|includes?|contains?) text|burned[- ]in (?:text|captions)",
+                text,
+                re.I,
+            )
+        ),
         disclosure_any=bool(
             re.search(r"(?:one|any) of (?:the following|these)[^#]{0,200}#(?:Ad|Advertisement|Sponsored)\b", text, re.I | re.S)
         ),

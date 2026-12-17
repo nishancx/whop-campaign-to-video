@@ -1,0 +1,213 @@
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from PIL import Image  # noqa: E402
+
+from campaign_to_video import build, extract, ingest, plan, qa, transcribe  # noqa: E402
+from campaign_to_video.models import CampaignSpec, Segment, VideoPlan  # noqa: E402
+
+HAS_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
+def seg(start, end, text="words here", nsp=0.0, lp=-0.3):
+    return Segment(start, end, text, [], nsp, lp)
+
+
+class SpeechFilterTests(unittest.TestCase):
+    def test_clear_speech_is_kept(self):
+        kept, reason = transcribe.clean_speech([seg(0, 6), seg(6, 14)], 20.0)
+        self.assertEqual(len(kept), 2)
+        self.assertEqual(reason, "")
+
+    def test_music_like_segments_are_dropped(self):
+        kept, reason = transcribe.clean_speech([seg(0, 6), seg(6, 14, lp=-1.6), seg(14, 18, nsp=0.9)], 20.0)
+        self.assertEqual(len(kept), 1)
+        self.assertIn("2 low-confidence", reason)
+
+    def test_all_music_gives_no_speech(self):
+        kept, reason = transcribe.clean_speech([seg(0, 5, lp=-1.8), seg(5, 9, nsp=0.8)], 20.0)
+        self.assertEqual(kept, [])
+        self.assertIn("music", reason)
+
+    def test_sparse_speech_over_long_clip_is_treated_as_music(self):
+        # the real case: 2.9 s of "speech" (song lyrics) in a 23.5 s clip
+        kept, reason = transcribe.clean_speech([seg(0, 1.8), seg(2.0, 2.9)], 23.5)
+        self.assertEqual(kept, [])
+        self.assertIn("treated as music", reason)
+
+    def test_empty_transcript(self):
+        self.assertEqual(transcribe.clean_speech([], 20.0), ([], "no speech found"))
+
+    def test_quality_fields_survive_to_segments(self):
+        items = [{"start": 0, "end": 2, "text": "hi", "no_speech_prob": 0.7, "avg_logprob": -1.2}]
+        s = transcribe.to_segments(items)[0]
+        self.assertEqual((s.no_speech_prob, s.avg_logprob), (0.7, -1.2))
+
+
+COUNTDOWN_TEXT = (
+    "Clip official footage from the Clipping folder (Dropbox - \"Clips with Text\")\n"
+    "CAPTION MUST tag @countdownnye in a fun, natural way - e.g. \"oh we will so be there @countdownnye\"\n"
+    "Optional Caption: oh we will so be there @countdownnye, Must include @countdownnye\n"
+)
+
+
+def spec_from(text, **kw):
+    raw = {"id": "c", "name": "Countdown NYE", "description": "", "guidelines": text, "docs": {}, "payout": {}, "mentions": ["countdownnye"]}
+    raw.update(kw)
+    return extract.extract_heuristic(raw)
+
+
+class BurnedTextTests(unittest.TestCase):
+    def test_brief_flags_text_clips(self):
+        spec = spec_from(COUNTDOWN_TEXT)
+        self.assertTrue(spec.footage_has_text)
+        self.assertFalse(spec_from("Clip the show").footage_has_text)
+
+    def test_caption_examples_are_clean(self):
+        spec = spec_from(COUNTDOWN_TEXT)
+        self.assertIn("oh we will so be there @countdownnye", spec.caption_examples)
+        self.assertFalse(any("Must include" in e for e in spec.caption_examples))
+        self.assertEqual(plan.example_caption(spec), "oh we will so be there")
+
+    def test_file_name_can_signal_text(self):
+        spec = CampaignSpec()
+        self.assertTrue(plan.has_burned_text(spec, Path("Shaq - Text.mov")))
+        self.assertTrue(plan.has_burned_text(spec, Path("James_Hype-Text.mov")))
+        self.assertFalse(plan.has_burned_text(spec, Path("context.mov")))
+        self.assertFalse(plan.has_burned_text(spec, Path("clip.mov")))
+
+    def test_overlay_modes(self):
+        text_spec = CampaignSpec(footage_has_text=True)
+        self.assertFalse(plan.use_overlays(text_spec, None, "auto"))
+        self.assertTrue(plan.use_overlays(text_spec, None, "on"))
+        self.assertFalse(plan.use_overlays(CampaignSpec(), None, "off"))
+        self.assertTrue(plan.use_overlays(CampaignSpec(), None, "auto"))
+
+    def test_text_footage_plan_has_no_overlays_and_uses_example_caption(self):
+        spec = spec_from(COUNTDOWN_TEXT)
+        p = plan.deterministic_plan(spec, "official_clip", [], 23.5)
+        self.assertFalse(p.overlays)
+        self.assertEqual(p.hook_text, "")
+        self.assertEqual(p.caption.split("\n")[0], "oh we will so be there")
+        self.assertIn("@countdownnye", p.caption)
+        self.assertEqual(p.caption.count("@countdownnye"), 1)  # not duplicated from the example
+        self.assertTrue(any("on-screen text" in n for n in p.notes))
+
+    def test_plain_footage_without_speech_still_gets_a_hook(self):
+        spec = spec_from("Clip the show. e.g. \"what a night for the show\"")
+        p = plan.deterministic_plan(spec, "official_clip", [], 20.0)
+        self.assertTrue(p.overlays)
+        self.assertEqual(p.hook_text, "what a night for the show")
+        self.assertTrue(any("not from speech" in n for n in p.notes))
+
+    def test_speech_hook_wins_when_present(self):
+        spec = spec_from(COUNTDOWN_TEXT)
+        segs = [Segment(0, 20, "The biggest moment of the night happened right here.")]
+        p = plan.deterministic_plan(spec, "official_clip", segs, 20.0, Path("clip.mov"), overlays="on")
+        self.assertTrue(p.hook_text.startswith("The biggest moment"))
+
+    def test_qa_hook_check_with_overlays_off(self):
+        spec = CampaignSpec()
+        p = VideoPlan(overlays=False, hook_text="")
+        checks = {c.name: c for c in qa.run_checks(spec, p, {"width": 1080, "height": 1920, "duration": 20})}
+        self.assertTrue(checks["hook_text_in_first_3s"].ok)
+        self.assertIn("not verified", checks["hook_text_in_first_3s"].detail)
+        p2 = VideoPlan(overlays=True, hook_text="")
+        checks = {c.name: c for c in qa.run_checks(spec, p2, {"width": 1080, "height": 1920, "duration": 20})}
+        self.assertFalse(checks["hook_text_in_first_3s"].ok)
+
+
+class LayoutTests(unittest.TestCase):
+    def test_parse_cropdetect_takes_last(self):
+        out = "x crop=1080:1346:0:286\ny crop=1080:1350:0:284\n"
+        self.assertEqual(build.parse_cropdetect(out), (1080, 1350, 0, 284))
+        self.assertIsNone(build.parse_cropdetect("no crop here"))
+
+    def test_choose_layout(self):
+        self.assertEqual(build.choose_layout("auto", 1080, 1920), "crop")
+        self.assertEqual(build.choose_layout("auto", 1080, 1350), "blur")  # 4:5 inside 9:16 bars
+        self.assertEqual(build.choose_layout("auto", 1920, 1080), "blur")
+        self.assertEqual(build.choose_layout("crop", 1920, 1080), "crop")
+
+    def test_ffmpeg_cmd_applies_crop_and_skips_overlay_input(self):
+        cmd = build.ffmpeg_cmd(Path("a.mp4"), Path("o.mp4"), 0, 5, "blur", (1080, 1350, 0, 285), overlay=False)
+        graph = cmd[cmd.index("-filter_complex") + 1]
+        self.assertIn("crop=1080:1350:0:285,split=2", graph)
+        self.assertNotIn("concat", cmd)
+        self.assertNotIn("[ov]", graph)
+        with_overlay = build.ffmpeg_cmd(Path("a.mp4"), Path("o.mp4"), 0, 5, "crop", None, overlay=True)
+        self.assertIn("concat", with_overlay)
+
+
+def make_barred_video(path, color_source="testsrc2", dark=False):
+    """1080x1920 video whose real picture is 1080x1350, centred, with black bars above and below."""
+    source = "color=c=0x101010:s=1080x1350:d=2" if dark else f"{color_source}=size=1080x1350:rate=15:duration=2"
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", source,
+         "-vf", "pad=1080:1920:0:285:black", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)],
+        check=True,
+    )
+
+
+@unittest.skipUnless(HAS_FFMPEG, "ffmpeg and ffprobe are required")
+class BarCropTests(unittest.TestCase):
+    def test_detects_centred_bars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "bars.mp4"
+            make_barred_video(video)
+            crop = build.detect_content_crop(video, 0, 2, 1080, 1920)
+            self.assertIsNotNone(crop)
+            w, h, x, y = crop
+            self.assertEqual(w, 1080)
+            self.assertAlmostEqual(h, 1350, delta=6)
+            self.assertAlmostEqual(y, 285, delta=6)
+
+    def test_no_crop_for_full_frame(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "full.mp4"
+            subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=1080x1920:rate=15:duration=2",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", str(video)],
+                check=True,
+            )
+            self.assertIsNone(build.detect_content_crop(video, 0, 2, 1080, 1920))
+
+    def test_build_video_removes_bars_and_fills_frame(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            video = tmp_path / "bars.mp4"
+            make_barred_video(video)
+            out = tmp_path / "out" / "video.mp4"
+            decided = build.build_video(video, out, 0.0, 2.0, "", [], "auto", overlays=False)
+            self.assertEqual(decided["layout"], "blur")
+            self.assertIsNotNone(decided["crop"])
+            info = build.probe(out)
+            self.assertEqual((info["width"], info["height"]), (1080, 1920))
+            frame = tmp_path / "f.png"
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", "0.5", "-i", str(out), "-frames:v", "1", str(frame)], check=True)
+            img = Image.open(frame).convert("RGB")
+            # the old output had pure-black bars at the top; the blurred fill must not
+            top = [sum(img.getpixel((x, 20))) / 3 for x in range(0, 1080, 90)]
+            self.assertGreater(sum(top) / len(top), 25)
+            self.assertFalse((out.parent / "overlay").exists())  # no overlay assets when overlays are off
+
+    def test_overlays_still_work_after_crop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            video = tmp_path / "bars.mp4"
+            make_barred_video(video)
+            out = tmp_path / "out" / "video.mp4"
+            decided = build.build_video(video, out, 0.0, 2.0, "Hook text", [Segment(0, 2, "a few spoken words")], "auto", True)
+            self.assertTrue(decided["overlays"])
+            self.assertTrue((out.parent / "overlay" / "overlay.txt").exists())
+            self.assertEqual(build.probe(out)["height"], 1920)
+
+
+if __name__ == "__main__":
+    unittest.main()

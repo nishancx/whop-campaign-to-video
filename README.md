@@ -23,6 +23,9 @@ PYTHONPATH=src python3 -m campaign_to_video make-video <campaign-url> \
 ```
 
 - **Output:** `out/<campaign_id>/` holds `video.mp4`, `caption.txt`, `plan.json`, `spec.json`, `qa.json`.
+- **Layout:** `--layout auto` (default) trims black bars baked into the picture, fills the frame when the picture is near 9:16, and otherwise fits it over a blurred copy. Use `crop` or `blur` to force one.
+- **Overlays:** `--overlays auto` (default) skips our hook and captions when the brief or file name says the footage already has text ("Clips with Text"). Use `on` or `off` to force it.
+- **Speech filter:** with `--transcribe`, segments that look like music or noise are dropped. A clip with too little speech is treated as having none, and the hook comes from the brief's example caption instead.
 - **Login pages:** save the campaign page as HTML and pass `--html page.html`.
 - **Footage:** run `footage <url>` to list the brief's links (dry run, nothing is downloaded). Add `--yes` to download. Files go to `cache/footage/<campaign_id>/`. Then pass one to `--footage`.
 - **Download support:** direct video links, Dropbox files and folders (zip, videos only), single Google Drive files, and YouTube when `yt-dlp` is already on your PATH. Drive folders need a manual download.

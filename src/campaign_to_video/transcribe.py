@@ -30,7 +30,7 @@ def file_key(path: Path, model: str) -> str:
     """Cheap content key: size plus the first and last 4 MB, plus the model name."""
     try:
         size = path.stat().st_size
-        digest = hashlib.sha256(f"{size}:{model}".encode("utf-8"))
+        digest = hashlib.sha256(f"v2:{size}:{model}".encode("utf-8"))  # v2: transcripts keep quality scores
         with path.open("rb") as handle:
             digest.update(handle.read(SAMPLE_BYTES))
             if size > 2 * SAMPLE_BYTES:
@@ -66,6 +66,8 @@ def faster_whisper_runner(path: Path, model: str, language: Optional[str]) -> Tu
                     "start": float(seg.start),
                     "end": float(seg.end),
                     "text": seg.text.strip(),
+                    "no_speech_prob": float(getattr(seg, "no_speech_prob", 0.0) or 0.0),
+                    "avg_logprob": float(getattr(seg, "avg_logprob", 0.0) or 0.0),
                     "words": [
                         {"start": float(w.start), "end": float(w.end), "word": w.word.strip()}
                         for w in (seg.words or [])
@@ -82,11 +84,42 @@ def to_segments(items: List[Dict[str, Any]]) -> List[Segment]:
     for item in items:
         try:
             out.append(
-                Segment(float(item["start"]), float(item["end"]), str(item["text"]).strip(), item.get("words") or [])
+                Segment(
+                    float(item["start"]),
+                    float(item["end"]),
+                    str(item["text"]).strip(),
+                    item.get("words") or [],
+                    float(item.get("no_speech_prob") or 0.0),
+                    float(item.get("avg_logprob") or 0.0),
+                )
             )
         except (KeyError, TypeError, ValueError) as exc:
             log.warning("skipping bad transcript segment %r: %s", item, exc)
     return out
+
+
+MAX_NO_SPEECH = 0.6
+MIN_LOGPROB = -1.0
+MIN_SPEECH_RATIO = 0.15
+MIN_SPEECH_SECONDS = 3.0
+
+
+def clean_speech(segments: List[Segment], duration: float) -> Tuple[List[Segment], str]:
+    """Drop segments that are probably music or noise. Return (segments, reason).
+
+    Whisper invents lyrics for music. A segment is dropped when Whisper doubts it is speech or is
+    not confident. If what remains covers too little of the clip, there is no usable speech at all.
+    """
+    kept = [s for s in segments if s.no_speech_prob <= MAX_NO_SPEECH and s.avg_logprob >= MIN_LOGPROB]
+    dropped = len(segments) - len(kept)
+    spoken = sum(max(0.0, s.end - s.start) for s in kept)
+    needed = max(MIN_SPEECH_SECONDS, MIN_SPEECH_RATIO * duration) if duration else MIN_SPEECH_SECONDS
+    if not kept:
+        return [], "no speech found" if not segments else f"all {dropped} segment(s) look like music or noise"
+    if spoken < needed:
+        return [], f"speech covers {spoken:.1f}s of {duration:.1f}s (needs {needed:.1f}s); treated as music"
+    reason = f"dropped {dropped} low-confidence segment(s)" if dropped else ""
+    return kept, reason
 
 
 def transcribe(

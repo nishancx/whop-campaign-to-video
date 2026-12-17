@@ -78,6 +78,7 @@ def window_text(segments: List[Segment], start: float, end: float) -> str:
 
 
 def hook_from_text(text: str, limit: int = 9) -> str:
+    """First sentence of the text, cut to `limit` words."""
     sentence = re.split(r"(?<=[.!?])\s+", text.strip())[0] if text.strip() else ""
     words = sentence.split()
     hook = " ".join(words[:limit]).rstrip(",;:")
@@ -129,34 +130,85 @@ def build_caption(spec: CampaignSpec, body: str) -> str:
     return "\n".join(lines)
 
 
+def has_burned_text(spec: CampaignSpec, footage: Optional[Path]) -> bool:
+    """True when the provided clips already carry on-screen text (the brief or the file name says so)."""
+    name = re.sub(r"[_\-.]", " ", footage.stem.lower()) if footage else ""
+    return spec.footage_has_text or bool(re.search(r"\btext\b", name))
+
+
+def use_overlays(spec: CampaignSpec, footage: Optional[Path], mode: str = "auto") -> bool:
+    if mode == "on":
+        return True
+    if mode == "off":
+        return False
+    return not has_burned_text(spec, footage)
+
+
+def example_caption(spec: CampaignSpec) -> str:
+    """First brief example caption, without the tag handles we add ourselves."""
+    for example in spec.caption_examples:
+        cleaned = example
+        for tag in spec.tags:
+            cleaned = re.sub(rf"@{re.escape(tag)}\b", "", cleaned, flags=re.I)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.-")
+        if cleaned:
+            return cleaned
+    return ""
+
+
 def deterministic_plan(
-    spec: CampaignSpec, archetype: str, segments: List[Segment], duration: float
+    spec: CampaignSpec,
+    archetype: str,
+    segments: List[Segment],
+    duration: float,
+    footage: Optional[Path] = None,
+    overlays: str = "auto",
 ) -> VideoPlan:
     start, end = pick_window(segments, spec.min_len, spec.max_len, duration)
     if duration:
         end = min(end, duration)
     text = window_text(segments, start, end)
-    hook = hook_from_text(text) or spec.name
+    speech_hook = hook_from_text(text)
+    example = example_caption(spec)
+    draw = use_overlays(spec, footage, overlays)
+
+    notes: List[str] = []
+    if not segments:
+        notes.append("no usable speech: used the start of the file")
+    if draw:
+        hook = speech_hook or (hook_from_text(example) if example else "") or hook_from_text(spec.name, 6)
+        if not speech_hook:
+            notes.append("hook taken from the brief's example caption or campaign name, not from speech")
+    else:
+        hook = ""
+        notes.append("footage already has on-screen text: no hook or caption overlays drawn")
+    body = speech_hook or example
     plan = VideoPlan(
         archetype=archetype,
         start=round(start, 2),
         end=round(end, 2),
         hook_text=hook,
-        hook_variants=[hook],
-        caption_body=ensure_keywords(spec, hook),
+        hook_variants=[hook] if hook else [],
+        caption_body=ensure_keywords(spec, body) if body or spec.caption_keywords else "",
+        overlays=draw,
         source="deterministic",
+        notes=notes,
     )
-    if not segments:
-        plan.notes.append("no transcript: used the start of the file and the campaign name as the hook")
     plan.caption = build_caption(spec, plan.caption_body)
     return plan
 
 
 def llm_plan(
-    spec: CampaignSpec, archetype: str, segments: List[Segment], duration: float, client: LLMClient
+    spec: CampaignSpec,
+    archetype: str,
+    segments: List[Segment],
+    duration: float,
+    client: LLMClient,
+    footage: Optional[Path] = None,
+    overlays: str = "auto",
 ) -> VideoPlan:
     """One Claude call. Invalid output falls back to the deterministic plan."""
-    base = deterministic_plan(spec, archetype, segments, duration)
+    base = deterministic_plan(spec, archetype, segments, duration, footage, overlays)
     transcript = "\n".join(f"[{s.start:.1f}-{s.end:.1f}] {s.text}" for s in segments)[:6000]
     system = (
         "You plan one short vertical video. Reply with one JSON object only. "
@@ -208,7 +260,11 @@ def llm_plan(
         hook_text=hook,
         hook_variants=[str(v) for v in (data.get("hook_variants") or [])][:3],
         caption_body=body,
+        overlays=base.overlays,
         source="claude",
+        notes=[n for n in base.notes if "on-screen text" in n],
     )
+    if not plan.overlays:
+        plan.hook_text = ""  # the footage's own text is the hook
     plan.caption = build_caption(spec, body)
     return plan

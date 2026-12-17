@@ -30,7 +30,11 @@ def _parser() -> argparse.ArgumentParser:
     mv.add_argument("--html", type=Path, help="saved campaign page, for pages that need a login")
     mv.add_argument("--cache", type=Path, default=Path("cache"))
     mv.add_argument("--out", type=Path, default=Path("out"))
-    mv.add_argument("--layout", choices=("crop", "blur"), default="crop")
+    mv.add_argument("--layout", choices=("auto", "crop", "blur"), default="auto", help="auto picks by picture shape")
+    mv.add_argument(
+        "--overlays", choices=("auto", "on", "off"), default="auto",
+        help="our hook and captions; auto turns them off when the footage already has text",
+    )
     mv.add_argument("--llm", action="store_true", help="use Qwen to fill gaps and Claude to plan")
     mv.add_argument("--spec-only", action="store_true", help="stop after extraction and routing")
 
@@ -131,22 +135,36 @@ def make_video(args: argparse.Namespace) -> int:
         elif args.transcribe:
             segments, language, saved = transcribe.transcribe(args.footage, args.cache, args.whisper_model)
             log.info("transcript saved to %s (language %s, %d segments)", saved, language or "?", len(segments))
+            segments, reason = transcribe.clean_speech(segments, info["duration"])
+            if reason:
+                log.info("speech filter: %s", reason)
+            if not segments:
+                language = ""  # language detection on music is unreliable
     except (BuildError, ValueError, transcribe.TranscribeError) as exc:
         log.error("%s", exc)
         return 4
 
-    video_plan = planner.deterministic_plan(spec, result.archetype, segments, info["duration"])
+    video_plan = planner.deterministic_plan(
+        spec, result.archetype, segments, info["duration"], args.footage, args.overlays
+    )
     if args.llm:
         claude = claude_client()
         if claude:
-            video_plan = planner.llm_plan(spec, result.archetype, segments, info["duration"], claude)
+            video_plan = planner.llm_plan(
+                spec, result.archetype, segments, info["duration"], claude, args.footage, args.overlays
+            )
         else:
             log.warning("--llm set but ANTHROPIC_API_KEY is missing; using the deterministic plan")
-    video_plan.layout = args.layout
-
     video_path = out_dir / "video.mp4"
     try:
-        build_video(args.footage, video_path, video_plan.start, video_plan.end, video_plan.hook_text, segments, args.layout)
+        decided = build_video(
+            args.footage, video_path, video_plan.start, video_plan.end, video_plan.hook_text,
+            segments, args.layout, video_plan.overlays,
+        )
+        video_plan.layout = decided["layout"]
+        if decided["crop"]:
+            video_plan.notes.append("trimmed black bars from the source picture")
+        video_plan.notes.append(f"layout: {decided['layout']}")
         final_info = probe(video_path)
     except BuildError as exc:
         log.error("%s", exc)
