@@ -45,6 +45,33 @@ class Word:
 
 
 @dataclass
+class Watermark:
+    """A brand logo kept on screen for the whole clip."""
+
+    path: Path
+    position: str = "bottom-left"  # top-left | top-right | bottom-left | bottom-right
+    scale: float = 0.14  # logo width as a share of the frame width
+    opacity: float = 1.0
+
+
+POSITIONS = ("top-left", "top-right", "bottom-left", "bottom-right")
+# Margins keep the logo clear of phone status bars and the platform caption and button area.
+MARGIN_SIDE = 48
+MARGIN_TOP = 160
+MARGIN_BOTTOM = 280
+
+
+def watermark_xy(position: str) -> Tuple[str, str]:
+    """ffmpeg overlay expressions for a corner position."""
+    if position not in POSITIONS:
+        raise BuildError(f"unknown watermark position '{position}'; use one of {', '.join(POSITIONS)}")
+    vertical, horizontal = position.split("-")
+    x = str(MARGIN_SIDE) if horizontal == "left" else f"W-w-{MARGIN_SIDE}"
+    y = str(MARGIN_TOP) if vertical == "top" else f"H-h-{MARGIN_BOTTOM}"
+    return x, y
+
+
+@dataclass
 class CaptionEvent:
     start: float
     end: float
@@ -261,6 +288,7 @@ def ffmpeg_cmd(
     layout: str = "crop",
     crop: Optional[Crop] = None,
     overlay: bool = True,
+    watermark: Optional[Watermark] = None,
 ) -> List[str]:
     """Build the ffmpeg command. Run it with cwd set to the overlay directory."""
     length = end - start
@@ -277,11 +305,26 @@ def ffmpeg_cmd(
             f"crop={WIDTH}:{HEIGHT},setsar=1[base]"
         )
     inputs = ["-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", str(src)]
+    parts = [base]
+    stage = "base"
+    next_input = 1
     if overlay:
         inputs += ["-f", "concat", "-safe", "0", "-i", "overlay.txt"]
-        graph = f"{base};[1:v]format=rgba,fps=30[ov];[base][ov]overlay=0:0:eof_action=pass,format=yuv420p[v]"
-    else:
-        graph = f"{base};[base]format=yuv420p[v]"
+        parts.append(f"[{next_input}:v]format=rgba,fps=30[ov];[{stage}][ov]overlay=0:0:eof_action=pass[comp]")
+        stage = "comp"
+        next_input += 1
+    if watermark:
+        # Last on top, so captions never cover it. The looped image lasts as long as the clip.
+        x, y = watermark_xy(watermark.position)
+        width = max(16, int(WIDTH * watermark.scale))
+        inputs += ["-loop", "1", "-framerate", "30", "-t", f"{length:.3f}", "-i", str(watermark.path)]
+        parts.append(
+            f"[{next_input}:v]scale={width}:-1,format=rgba,colorchannelmixer=aa={watermark.opacity:.2f}[wm];"
+            f"[{stage}][wm]overlay={x}:{y}:shortest=1[marked]"
+        )
+        stage = "marked"
+    parts.append(f"[{stage}]format=yuv420p[v]")
+    graph = ";".join(parts)
     return [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *inputs,
         "-filter_complex", graph, "-map", "[v]", "-map", "0:a?",
@@ -300,6 +343,7 @@ def build_video(
     segments: List[Segment],
     layout: str = "auto",
     overlays: bool = True,
+    watermark: Optional[Watermark] = None,
 ) -> Dict[str, Any]:
     """Render the final MP4. Returns what it decided: layout used and any bars it trimmed."""
     out = out.resolve()
@@ -315,10 +359,23 @@ def build_video(
     else:
         out.parent.mkdir(parents=True, exist_ok=True)
         work = out.parent
-    cmd = ffmpeg_cmd(src.resolve(), out, start, end, used, crop, overlays)
+    if watermark:
+        if not watermark.path.is_file():
+            raise BuildError(f"watermark file not found: {watermark.path}")
+        watermark = Watermark(watermark.path.resolve(), watermark.position, watermark.scale, watermark.opacity)
+    cmd = ffmpeg_cmd(src.resolve(), out, start, end, used, crop, overlays, watermark)
     try:
         subprocess.run(cmd, cwd=str(work), capture_output=True, text=True, check=True)
     except (OSError, subprocess.CalledProcessError) as exc:
         stderr = getattr(exc, "stderr", "") or ""
         raise BuildError(f"ffmpeg failed for {src} ({start}-{end}s): {exc} {stderr[:400]}") from exc
-    return {"layout": used, "crop": list(crop) if crop else None, "overlays": overlays}
+    return {
+        "layout": used,
+        "crop": list(crop) if crop else None,
+        "overlays": overlays,
+        "watermark": (
+            {"file": watermark.path.name, "position": watermark.position, "scale": watermark.scale, "opacity": watermark.opacity}
+            if watermark
+            else None
+        ),
+    }

@@ -122,6 +122,35 @@ def _length_range(text: str) -> Optional[Tuple[float, float]]:
     return None
 
 
+# "(?:[^.\n]|\.(?=\w))" stays inside a sentence but allows dots in file names such as cnpl_icon.png
+_IN_SENTENCE = r"(?:[^.\n]|\.(?=\w))"
+_WM_LINE = re.compile(
+    rf"watermark{_IN_SENTENCE}{{0,120}}\b(?:must|has to|should|required|mandatory|visible)\b"
+    rf"|\b(?:must|required|mandatory)\b{_IN_SENTENCE}{{0,40}}\bwatermark"
+    rf"|\b(?:add|place|put|overlay|include|show|display|keep)\b{_IN_SENTENCE}{{0,30}}\blogo\b{_IN_SENTENCE}{{0,50}}"
+    r"(?:on screen|on every|in every|throughout|for the entire|the whole)"
+    r"|\b(?:every|each|all) (?:clip|video|post)s? (?:must |needs? to |has to )?(?:be with|include|have|show|feature) "
+    r"(?:the |a |our )?(?:brand )?(?:logo|watermark)",
+    re.I,
+)
+_WM_FILE = re.compile(r"([\w\-.]+\.(?:png|webp|jpe?g))\b", re.I)
+_WM_POS = re.compile(r"\b(top|upper|bottom|lower)(?:[ -]?(left|right))?\b", re.I)
+
+
+def _watermark_rules(text: str, logo_required: bool) -> Tuple[bool, str, str]:
+    """(required, asset file name, corner). The corner is empty when the brief names none."""
+    for line in text.splitlines():
+        if _WM_LINE.search(line):
+            name = _WM_FILE.search(line)
+            pos = _WM_POS.search(line)
+            corner = ""
+            if pos:
+                vertical = "top" if pos.group(1).lower() in ("top", "upper") else "bottom"
+                corner = f"{vertical}-{(pos.group(2) or 'left').lower()}"
+            return True, name.group(1) if name else "", corner
+    return logo_required, "", ""
+
+
 _LIST_LINE = re.compile(r"^\s*(?:\d{1,2}[.)]|[-•*✔☐])\s+(.{8,260})$")
 _NEGATIVE = re.compile(r"\b(?:no|not|never|rejected?|rejection|removed|don'?t|do not|must not|without)\b", re.I)
 _MANUAL = re.compile(r"\bmust\b|at least|watermark|read the|\bsend\b|post from|analytics", re.I)
@@ -257,6 +286,7 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         if say:
             required_text.append(say.group(1).strip())
 
+    wm_required, wm_file, wm_position = _watermark_rules(text, bool(raw.get("logo_required")))
     list_rejections, manual_requirements = _list_rules(text)
     rejection_rules = _dedupe(_rejection_rules(text) + list_rejections)[:30]
 
@@ -331,6 +361,9 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
             )
         ),
         manual_requirements=manual_requirements,
+        watermark_required=wm_required,
+        watermark_file=wm_file,
+        watermark_position=wm_position,
         no_black_bars=bool(re.search(r"\bno [^.\n]{0,30}black bars|black bars? (?:are|is) not allowed|without black bars", text, re.I)),
         english_only=bool(
             re.search(r"english (?:content )?only|only[^.\n]{0,20}in english|(?:post|posts|posted) in english|^language:\s*english", text, re.I | re.M)

@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import download, extract, ingest, plan as planner, qa, transcribe
-from .build import BuildError, build_video, probe
+from . import build
+from .build import BuildError, Watermark, build_video, probe
 from .llm import claude_client, qwen_client
 from .models import CampaignSpec, Segment
 from .route import route
@@ -35,6 +36,13 @@ def _parser() -> argparse.ArgumentParser:
         "--overlays", choices=("auto", "on", "off"), default="auto",
         help="our hook and captions; auto turns them off when the footage already has text",
     )
+    mv.add_argument("--watermark", type=Path, help="brand logo image (PNG with transparency is best) kept on screen")
+    mv.add_argument(
+        "--watermark-position", choices=("auto",) + build.POSITIONS, default="auto",
+        help="auto uses the corner from the brief, else bottom-left",
+    )
+    mv.add_argument("--watermark-scale", type=float, default=0.14, help="logo width as a share of the frame width")
+    mv.add_argument("--watermark-opacity", type=float, default=1.0)
     mv.add_argument("--llm", action="store_true", help="use Qwen to fill gaps and Claude to plan")
     mv.add_argument("--spec-only", action="store_true", help="stop after extraction and routing")
 
@@ -91,6 +99,49 @@ def footage(args: argparse.Namespace) -> int:
     for path in saved:
         print(f"saved {path} ({_fmt_size(path.stat().st_size)})")
     return 0 if saved else 6
+
+
+def find_watermark(name: str, dirs: List[Path]) -> Optional[Path]:
+    """Look for the asset the brief names, in the places a clipper usually keeps brand files."""
+    if not name:
+        return None
+    for folder in dirs:
+        if folder.is_dir():
+            for path in folder.rglob(name):
+                if path.is_file():
+                    return path
+    return None
+
+
+def make_watermark(args: argparse.Namespace, spec: CampaignSpec) -> Optional[Watermark]:
+    """Choose the watermark file and placement. Raises ValueError for unusable settings."""
+    path = args.watermark
+    if path is None:
+        path = find_watermark(spec.watermark_file, [args.cache / "footage" / spec.campaign_id, Path("assets")])
+        if path:
+            log.info("using watermark %s found for the brief's %s", path, spec.watermark_file)
+    if path is None:
+        if spec.watermark_required:
+            log.warning(
+                "the brief requires a visible watermark/logo (%s). Download it from the brand assets and pass --watermark",
+                spec.watermark_file or "no file name given",
+            )
+        return None
+    if not 0.03 <= args.watermark_scale <= 0.5:
+        raise ValueError("--watermark-scale must be between 0.03 and 0.5")
+    if not 0.1 <= args.watermark_opacity <= 1.0:
+        raise ValueError("--watermark-opacity must be between 0.1 and 1.0")
+    try:
+        from PIL import Image
+
+        with Image.open(path) as img:
+            img.verify()
+    except Exception as exc:  # Pillow raises several types for unreadable images
+        raise ValueError(f"cannot read watermark image {path}: {exc}") from exc
+    position = args.watermark_position
+    if position == "auto":
+        position = spec.watermark_position or "bottom-left"
+    return Watermark(path, position, args.watermark_scale, args.watermark_opacity)
 
 
 def make_video(args: argparse.Namespace) -> int:
@@ -155,12 +206,19 @@ def make_video(args: argparse.Namespace) -> int:
             )
         else:
             log.warning("--llm set but ANTHROPIC_API_KEY is missing; using the deterministic plan")
+    try:
+        watermark = make_watermark(args, spec)
+    except ValueError as exc:
+        log.error("%s", exc)
+        return 4
+
     video_path = out_dir / "video.mp4"
     try:
         decided = build_video(
             args.footage, video_path, video_plan.start, video_plan.end, video_plan.hook_text,
-            segments, args.layout, video_plan.overlays,
+            segments, args.layout, video_plan.overlays, watermark,
         )
+        video_plan.watermark = decided["watermark"]
         video_plan.layout = decided["layout"]
         if decided["crop"]:
             video_plan.notes.append("trimmed black bars from the source picture")
@@ -171,7 +229,7 @@ def make_video(args: argparse.Namespace) -> int:
         return 5
 
     spoken = planner.window_text(segments, video_plan.start, video_plan.end)
-    report = qa.summarise(qa.run_checks(spec, video_plan, final_info, spoken, language, video_path), spec)
+    report = qa.summarise(qa.run_checks(spec, video_plan, final_info, spoken, language, video_path), spec, video_plan)
     _write(out_dir / "plan.json", json.dumps(video_plan.to_dict(), indent=2, ensure_ascii=False))
     _write(out_dir / "caption.txt", video_plan.caption + "\n")
     _write(out_dir / "qa.json", json.dumps(report, indent=2))

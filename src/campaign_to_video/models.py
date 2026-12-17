@@ -54,6 +54,9 @@ class CampaignSpec:
     rejection_rules: List[str] = field(default_factory=list)  # human-review items, not machine-checkable
     manual_requirements: List[str] = field(default_factory=list)  # things only a person can do or confirm
     no_black_bars: bool = False  # the brief bans footage with black bars
+    watermark_required: bool = False  # a brand logo or watermark must stay visible
+    watermark_file: str = ""  # asset name the brief gives, such as cnpl_icon.png
+    watermark_position: str = ""  # corner the brief asks for, if any
     # audience
     language: str = "en"
     tier1_percent: Optional[float] = None
@@ -87,6 +90,7 @@ class VideoPlan:
     caption: str = ""
     layout: str = "auto"  # "auto" | "crop" | "blur"
     overlays: bool = True  # draw our hook and captions; off when the footage already has text
+    watermark: Optional[Dict[str, Any]] = None  # file, position, scale, opacity of the logo applied
     source: str = "deterministic"  # "deterministic" | "claude"
     notes: List[str] = field(default_factory=list)
 

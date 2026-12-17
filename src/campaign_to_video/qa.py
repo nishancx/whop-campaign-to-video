@@ -32,7 +32,7 @@ def _looks_non_english(text: str) -> bool:
     return sum(1 for w in words if w in common) / len(words) < 0.06
 
 
-def manual_review(spec: CampaignSpec) -> List[str]:
+def manual_review(spec: CampaignSpec, watermark_applied: bool = False) -> List[str]:
     """Rules a script cannot verify. A person must confirm them before posting."""
     items: List[str] = []
     if spec.official_footage_only:
@@ -43,7 +43,13 @@ def manual_review(spec: CampaignSpec) -> List[str]:
         items.append(f"Post from an account with {spec.tier1_percent:g}%+ Tier 1 audience")
     if spec.engagement_floor:
         items.append(f"Keep likes visible and engagement at {spec.engagement_floor:g}%+")
-    items += [f"Do: {req}" for req in spec.manual_requirements]
+    items += [
+        f"Do: {req}"
+        for req in spec.manual_requirements
+        if not (watermark_applied and "watermark" in req.lower())  # the pipeline already applied it
+    ]
+    if watermark_applied and spec.watermark_required:
+        items.append("Check the logo stays clear of the action (the brief may say not to cover key moments)")
     items += [f"Avoid: {rule}" for rule in spec.rejection_rules]
     return items
 
@@ -88,6 +94,13 @@ def run_checks(
     checks.append(Check("banned_words", not hits, ", ".join(hits) or "none"))
     checks.append(Check("caption_length", len(caption) <= MAX_CAPTION, f"{len(caption)} chars"))
 
+    if spec.watermark_required:
+        wm = plan.watermark
+        if wm:
+            checks.append(Check("watermark", True, f"{wm.get('file')} at {wm.get('position')}, whole clip"))
+        else:
+            name = spec.watermark_file or "the brand logo"
+            checks.append(Check("watermark", False, f"required ({name}) but none supplied; pass --watermark"))
     if spec.no_black_bars and video_path is not None and plan.layout != "blur":
         # A blur fill has no black bars by design. Otherwise look at the output.
         from .build import detect_content_crop
@@ -123,7 +136,10 @@ def run_checks(
     return checks
 
 
-def summarise(checks: List[Check], spec: Optional[CampaignSpec] = None) -> Dict[str, object]:
+def summarise(
+    checks: List[Check], spec: Optional[CampaignSpec] = None, plan: Optional[VideoPlan] = None
+) -> Dict[str, object]:
     report: Dict[str, object] = {"passed": all(c.ok for c in checks), "checks": [asdict(c) for c in checks]}
-    report["manual_review"] = manual_review(spec) if spec else []
+    applied = bool(plan and plan.watermark)
+    report["manual_review"] = manual_review(spec, applied) if spec else []
     return report

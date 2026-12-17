@@ -25,6 +25,8 @@ PYTHONPATH=src python3 -m campaign_to_video make-video <campaign-url> \
 - **Output:** `out/<campaign_id>/` holds `video.mp4`, `caption.txt`, `plan.json`, `spec.json`, `qa.json`.
 - **Layout:** `--layout auto` (default) trims black bars baked into the picture, fills the frame when the picture is near 9:16, and otherwise fits it over a blurred copy. Use `crop` or `blur` to force one.
 - **Overlays:** `--overlays auto` (default) skips our hook and captions when the brief or file name says the footage already has text ("Clips with Text"). Use `on` or `off` to force it.
+- **Watermark:** when a brief requires a visible logo or watermark, QA fails until you supply it. Pass `--watermark logo.png` (a PNG with transparency is best). The logo stays on top for the whole clip, including over captions.
+- **Watermark placement:** `--watermark-position auto` (default) uses the corner the brief names, else bottom-left, which keeps clear of the platform's button column. Also `--watermark-scale` (default 0.14 of the width) and `--watermark-opacity`. If the file is not given, the tool looks for the brief's named asset under `cache/footage/<id>/` and `assets/`.
 - **Speech filter:** with `--transcribe`, segments that look like music or noise are dropped. A clip with too little speech is treated as having none, and the hook comes from the brief's example caption instead.
 - **Login pages:** save the campaign page as HTML and pass `--html page.html`.
 - **Footage:** run `footage <url>` to list the brief's links (dry run, nothing is downloaded). Add `--yes` to download. Files go to `cache/footage/<campaign_id>/`. Then pass one to `--footage`.

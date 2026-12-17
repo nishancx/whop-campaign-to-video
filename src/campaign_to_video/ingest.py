@@ -178,6 +178,7 @@ def normalise_campaign(data: Dict[str, Any], url: str = "") -> Dict[str, Any]:
         "content_types": [c.get("name", "") for c in content.get("contentTypes") or []],
         "categories": [c.get("name", "") for c in content.get("contentCategories") or []],
         "references": refs,
+        "logo_required": bool(((cfg.get("rules") or {}).get("branding") or {}).get("logoRequired")),
         "caption_text": [
             str(t) for t in (((cfg.get("rules") or {}).get("caption") or {}).get("text") or []) if t
         ],
