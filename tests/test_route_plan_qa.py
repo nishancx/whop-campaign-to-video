@@ -78,6 +78,29 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(lines[1], "Watch Example Show")
         self.assertEqual(lines[2], "#Ad #ExampleShow @exampleshow")
 
+    def test_disclosure_any_own_line_no_other_hashtags(self):
+        s = spec(
+            disclosure=["#Ad", "#Advertisement"],
+            required_hashtags=["#Extra"],
+            disclosure_any=True,
+            disclosure_own_line=True,
+            no_other_hashtags=True,
+            required_text=[],
+        )
+        lines = plan.build_caption(s, "A line").split("\n")
+        self.assertEqual(lines, ["A line", "@exampleshow", "#Ad"])
+        p = plan.deterministic_plan(s, "official_clip", SEGMENTS, 40)
+        info = {"width": 1080, "height": 1920, "duration": p.end - p.start}
+        failed = {c.name for c in qa.run_checks(s, p, info) if not c.ok}
+        self.assertNotIn("disclosure_own_line", failed)
+        self.assertNotIn("no_other_hashtags", failed)
+
+    def test_qa_catches_shared_line_and_extra_hashtags(self):
+        s = spec(disclosure_own_line=True, no_other_hashtags=True, required_hashtags=[])
+        p = VideoPlan(hook_text="Hook", caption="Text\n#Ad #Extra")
+        failed = {c.name for c in qa.run_checks(s, p, {"width": 1080, "height": 1920, "duration": 20}) if not c.ok}
+        self.assertTrue({"disclosure_own_line", "no_other_hashtags"} <= failed)
+
     def test_caption_keyword_added_when_missing(self):
         s = spec(caption_keywords=["Boxabl", "Casita"])
         self.assertEqual(plan.ensure_keywords(s, "Big moment"), "Big moment | Boxabl")

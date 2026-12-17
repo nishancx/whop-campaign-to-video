@@ -82,6 +82,10 @@ def find_campaign(html: str) -> Dict[str, Any]:
     """Return the campaign detail object from the page's dehydrated query cache."""
     flight = flight_text(html)
     marker = flight.find('"queries":[')
+    if marker >= 0 and '"campaign-disclaimer"' in flight and '"detail"' not in flight:
+        raise IngestError(
+            "campaign is gated behind a disclaimer; accept it in the browser, then save the page and use --html"
+        )
     if marker < 0:
         raise IngestError("no query cache in page; the page may need a login. Save it and use --html")
     start = marker + len('"queries":')
@@ -145,6 +149,9 @@ def normalise_campaign(data: Dict[str, Any], url: str = "") -> Dict[str, Any]:
         "content_types": [c.get("name", "") for c in content.get("contentTypes") or []],
         "categories": [c.get("name", "") for c in content.get("contentCategories") or []],
         "references": refs,
+        "caption_text": [
+            str(t) for t in (((cfg.get("rules") or {}).get("caption") or {}).get("text") or []) if t
+        ],
         "mentions": [
             str(m).lstrip("@")
             for m in (((cfg.get("rules") or {}).get("caption") or {}).get("mentions") or [])

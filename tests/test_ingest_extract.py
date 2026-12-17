@@ -244,6 +244,49 @@ class FalsePositiveTests(unittest.TestCase):
         self.assertTrue(spec.rejection_rules[0].startswith("NO STORY"))
 
 
+class DisclosureAndHashtagTests(unittest.TestCase):
+    def spec_for(self, text, **extra):
+        raw = ingest.normalise_campaign(DETAIL)
+        raw["description"] = ""  # the shared fixture's description carries its own hashtags
+        raw["guidelines"] = text
+        raw.update(extra)
+        return extract.extract_heuristic(raw)
+
+    def test_optional_hashtags_are_skipped(self):
+        spec = self.spec_for(
+            "add these three hashtags in this order:\n"
+            "POV: making a game #forgepartner #robloxdev #roblox\n"
+            "After those three, you can add a few more for reach:\n"
+            "#gamedev #ai #coding\n"
+        )
+        self.assertEqual(spec.disclosure, ["#forgepartner"])
+        self.assertEqual(spec.required_hashtags, ["#robloxdev", "#roblox"])
+
+    def test_one_of_disclosure_and_own_line(self):
+        spec = self.spec_for(
+            "Every post must include one of the following, on its own line:\n"
+            "#Ad   #Advertisement   #Sponsored\nMust appear alone on its own separate line\nNo other hashtags allowed"
+        )
+        self.assertTrue(spec.disclosure_any)
+        self.assertTrue(spec.disclosure_own_line)
+        self.assertTrue(spec.no_other_hashtags)
+
+    def test_likes_per_thousand_sets_engagement_floor(self):
+        self.assertEqual(self.spec_for("You get fewer than 10 likes per 1,000 views.").engagement_floor, 1.0)
+
+    def test_structured_caption_text(self):
+        spec = self.spec_for("nothing here", caption_text=["Phrase one", "Phrase two"])
+        self.assertEqual(spec.required_text, ["Phrase one", "Phrase two"])
+
+    def test_gated_page_gives_clear_error(self):
+        queries = [{"queryKey": ["campaign-disclaimer", CAMPAIGN_ID], "state": {"data": None}}]
+        flight = '0:{"state":{"queries":' + json.dumps(queries) + "}}"
+        page = "<script>self.__next_f.push([1," + json.dumps(flight) + "])</script>"
+        with self.assertRaises(ingest.IngestError) as ctx:
+            ingest.find_campaign(page)
+        self.assertIn("disclaimer", str(ctx.exception))
+
+
 class CaptionKeywordTests(unittest.TestCase):
     BOXABL = (
         "A caption that mentions Boxabl. The description/caption must include something "

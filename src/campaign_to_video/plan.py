@@ -102,10 +102,21 @@ def build_caption(spec: CampaignSpec, body: str) -> str:
     lines = [body.strip()] if body.strip() else []
     lines += spec.required_text
     mentions = ["@" + t for t in spec.tags]
+    disclosure = spec.disclosure[:1] if spec.disclosure_any else spec.disclosure
+    hashtags = [] if spec.no_other_hashtags else spec.required_hashtags
     tags: List[str] = []
-    for tag in spec.disclosure + spec.required_hashtags:
+    for tag in disclosure + hashtags:
         if tag.lower() not in (t.lower() for t in tags):
             tags.append(tag)
+    if spec.disclosure_own_line and disclosure:
+        # The disclosure stands alone, straight after the caption text. Handles go in the text.
+        if mentions:
+            lines.append(" ".join(mentions))
+        lines.append(" ".join(disclosure))
+        rest = [t for t in tags if t not in disclosure]
+        if rest:
+            lines.append(" ".join(rest))
+        return "\n".join(lines)
     if spec.hashtags_last:
         # Briefs that say "end with #tags" need the hashtags as the final words.
         if mentions:

@@ -38,6 +38,9 @@ class CampaignSpec:
     tags: List[str] = field(default_factory=list)
     banned_words: List[str] = field(default_factory=list)
     hashtags_last: bool = False  # caption must end with the required hashtags
+    disclosure_any: bool = False  # the brief lists alternatives: use one of the disclosure tags
+    disclosure_own_line: bool = False  # the disclosure tag must stand alone on its own line
+    no_other_hashtags: bool = False  # nothing but the disclosure tag may be a hashtag
     # The caption text (not tags) must mention at least one of these, e.g. the brand or product.
     caption_keywords: List[str] = field(default_factory=list)
     # content rules

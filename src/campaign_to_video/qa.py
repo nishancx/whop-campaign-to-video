@@ -78,6 +78,12 @@ def run_checks(
     checks.append(Check("banned_words", not hits, ", ".join(hits) or "none"))
     checks.append(Check("caption_length", len(caption) <= MAX_CAPTION, f"{len(caption)} chars"))
 
+    if spec.disclosure_own_line and spec.disclosure:
+        own = [ln.strip() for ln in caption.splitlines() if ln.strip() in spec.disclosure]
+        checks.append(Check("disclosure_own_line", bool(own), "found alone on a line" if own else "not on its own line"))
+    if spec.no_other_hashtags:
+        extra = [h for h in re.findall(r"#\w+", caption) if h.lower() not in {d.lower() for d in spec.disclosure}]
+        checks.append(Check("no_other_hashtags", not extra, ", ".join(extra) or "only the disclosure tag"))
     if spec.caption_keywords:
         plain = re.sub(r"@\w[\w.]*", " ", caption).lower()
         found = [k for k in spec.caption_keywords if k.lower() in plain]

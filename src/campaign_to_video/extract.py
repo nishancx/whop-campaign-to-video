@@ -83,6 +83,23 @@ def _ai_policy(text: str) -> Optional[str]:
     return None
 
 
+_OPTIONAL_CONTEXT = re.compile(
+    r"you can add|\boptional\b|for reach|a few more|feel free|\bsuggest|\bideas?\b|\bexamples?\b", re.I
+)
+
+
+def _required_hashtags(text: str) -> List[str]:
+    """Hashtags in the brief, skipping lines (and the line after) that call them optional."""
+    found: List[str] = []
+    skip_next = False
+    for line in text.splitlines():
+        optional = skip_next or bool(_OPTIONAL_CONTEXT.search(line))
+        skip_next = bool(_OPTIONAL_CONTEXT.search(line)) and not re.search(r"#\w+", line)
+        if not optional:
+            found += re.findall(r"#[A-Za-z0-9_]+", line)
+    return _dedupe(found)
+
+
 def _required_mentions(raw: Dict[str, Any], text: str) -> List[str]:
     """Handles the caption must tag. Prefer the structured rule, else read 'tag @x' lines."""
     structured = [m for m in (raw.get("mentions") or []) if m]
@@ -115,6 +132,12 @@ def _caption_keywords(text: str) -> List[str]:
     return _dedupe(words)[:8]
 
 
+def _likes_per_thousand(text: str) -> Optional[float]:
+    """'10 likes per 1,000 views' means a 1% engagement floor."""
+    match = re.search(r"(\d+(?:\.\d+)?)\s*(?:\+\s*)?likes per 1,?000 views", text, re.I)
+    return float(match.group(1)) / 10.0 if match else None
+
+
 def _footage_key(url: str) -> str:
     """Identify a link by path, keeping only the video id so share parameters do not split it."""
     parsed = urlparse(url)
@@ -144,7 +167,7 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         re.findall(r"(?:\bno|\bnever(?: use)?|\bdo not (?:use|add|include)|\bdon'?t (?:use|add|include))\s+(#[A-Za-z0-9_]+)", text, re.I)
     )
     forbidden_lower = {t.lower() for t in forbidden_tags}
-    hashtags = [h for h in _dedupe(re.findall(r"#[A-Za-z0-9_]+", text)) if h.lower() not in forbidden_lower]
+    hashtags = [h for h in _required_hashtags(text) if h.lower() not in forbidden_lower]
     disclosure = [h for h in hashtags if h.lower() in DISCLOSURE_TAGS or h.lower().endswith("partner")]
     required = [h for h in hashtags if h not in disclosure]
     mentions = _required_mentions(raw, text)
@@ -168,6 +191,7 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         if re.search(r"caption", line, re.I) and re.search(r"must (?:say|include|mention)|required caption", line, re.I):
             required_text += re.findall(r"[“\"]([^”\"]{3,100})[”\"]", line)
 
+    required_text += [t for t in (raw.get("caption_text") or []) if t]
     # Lines such as "2. Say Beast Games: World Champions is on Prime Video."
     for line in text.splitlines():
         say = re.match(r"^\s*(?:\d+[.)]\s*)?(?:Caption (?:must )?says?|Say)\s+([A-Z][^\n]{5,120}?)\.?\s*$", line)
@@ -221,6 +245,12 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         tags=mentions,
         banned_words=_dedupe(banned + forbidden_tags),
         caption_keywords=_caption_keywords(text),
+        disclosure_any=bool(
+            re.search(r"(?:one|any) of (?:the following|these)[^#]{0,200}#(?:Ad|Advertisement|Sponsored)\b", text, re.I | re.S)
+        ),
+        disclosure_own_line=bool(disclosure)
+        and bool(re.search(r"alone on its own|own separate line|on its own line", text, re.I)),
+        no_other_hashtags=bool(re.search(r"no other hashtags", text, re.I)),
         hashtags_last=bool(re.search(r"end (?:every video |your caption |the caption )?with\s+#", text, re.I)),
         no_ai_voice=bool(
             re.search(r"\bno ai[- ](?:voice|voiceover|narration)|ai voiceovers?[^.\n]{0,40}(?:not allowed|banned)", text, re.I)
@@ -238,7 +268,8 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         ),
         engagement_floor=_first_float(
             [r"(\d+(?:\.\d+)?)\s*%\s*engagement", r"engagement rate[^.\n]{0,20}?(\d+(?:\.\d+)?)\s*%"], text
-        ),
+        )
+        or _likes_per_thousand(text),
         hook_rules=hooks,
         needs_face=needs_face,
         needs_app_access=bool(
