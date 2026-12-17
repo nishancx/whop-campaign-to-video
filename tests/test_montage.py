@@ -95,15 +95,51 @@ class WindowTests(unittest.TestCase):
         seg(44.0, 50.0, "last line of the song"),
     ]
 
-    def test_starts_just_before_the_first_title_line(self):
+    def test_starts_in_the_gap_before_the_first_title_line(self):
         start, length, heard = lyrics.choose_window(self.SONG, TITLE, 27.0, song_end=60.0)
-        self.assertEqual((start, length, heard), (9.0, 27.0, True))
+        self.assertEqual((start, heard), (9.0, True))  # the line before ends at 6.0, so 9.0 is in the quiet gap
 
-    def test_window_does_not_run_past_the_end_of_the_song(self):
-        start, length, heard = lyrics.choose_window(self.SONG[4:], TITLE, 27.0, song_end=50.0)
-        self.assertEqual((start, length), (23.0, 27.0))
-        start, length, _ = lyrics.choose_window(self.SONG[4:], TITLE, 27.0, song_end=30.0)
-        self.assertEqual(start, 3.0)
+    def test_never_ends_in_the_middle_of_a_line(self):
+        for target in (12.0, 15.0, 20.0, 27.0, 30.0, 40.0):
+            with self.subTest(target=target):
+                start, length, _ = lyrics.choose_window(self.SONG, TITLE, target, song_end=60.0)
+                end = start + length
+                for seg in self.SONG:
+                    self.assertFalse(seg.start + 0.06 < end < seg.end, f"ends at {end} inside {seg.text!r}")
+                self.assertTrue(any(0.04 < end - seg.end <= lyrics.TAIL + 0.01 for seg in self.SONG))
+
+    def test_the_end_is_the_line_end_nearest_the_wanted_length(self):
+        start, length, _ = lyrics.choose_window(self.SONG, TITLE, 13.0, song_end=60.0)
+        self.assertAlmostEqual(start + length, 22.0, delta=0.4)  # 9.0 + 13 is 22.0, the end of "i'd give anything"
+
+    def test_respects_the_maximum_length_of_the_brief(self):
+        start, length, _ = lyrics.choose_window(self.SONG, TITLE, 40.0, song_end=60.0, max_len=20.0)
+        self.assertLessEqual(length, 20.0)
+        self.assertAlmostEqual(start + length, 22.0, delta=0.4)
+
+    def test_respects_the_minimum_length_of_the_brief(self):
+        _, length, _ = lyrics.choose_window(self.SONG, TITLE, 5.0, song_end=60.0, min_len=12.0)
+        self.assertGreaterEqual(length, 13.0)
+
+    def test_when_no_line_fits_the_end_of_the_song_is_used(self):
+        start, length, _ = lyrics.choose_window(self.SONG[4:], TITLE, 27.0, song_end=50.0)
+        self.assertEqual((start, start + length), (39.0, 50.0))
+
+    def test_the_tail_never_runs_into_the_next_line(self):
+        song = [seg(10.0, 17.0, "do they let you hear me in heaven"), seg(17.0, 22.0, "next line starts at once"), seg(30.0, 34.0, "after a gap")]
+        _, length, _ = lyrics.choose_window(song, TITLE, 8.0, song_end=60.0, min_len=0)
+        self.assertAlmostEqual(9.0 + length, 17.05, delta=0.02)  # ends 0.05 s after the line, before the next one is sung
+        _, length, _ = lyrics.choose_window(song[1:], "next line starts at once", 6.0, song_end=60.0, min_len=0)
+        self.assertAlmostEqual(16.0 + length, 22.0 + lyrics.TAIL, delta=0.02)  # there is a gap after this line, so the full tail
+
+    def test_a_sliver_of_the_next_line_is_left_out_of_the_stretch(self):
+        stretch = lyrics.cut_stretch([seg(10.0, 14.0, "kept line"), seg(14.0, 20.0, "next line")], 9.0, 5.2)
+        self.assertEqual([s.text for s in stretch], ["kept line"])
+
+    def test_a_line_that_overlaps_the_start_is_not_cut_into(self):
+        song = [seg(0.0, 9.8, "previous line"), seg(10.0, 14.0, "do they let you hear me in heaven"), seg(14.0, 20.0, "more words here")]
+        start, _, _ = lyrics.choose_window(song, TITLE, 15.0, song_end=60.0)
+        self.assertGreaterEqual(start, 9.85)  # after the previous line, not inside it
 
     def test_no_title_line_falls_back_to_the_first_words(self):
         start, _, heard = lyrics.choose_window([seg(5.0, 9.0, "other words"), seg(9.0, 12.0, "more")], TITLE, 20.0, song_end=60.0)
@@ -122,6 +158,25 @@ class WindowTests(unittest.TestCase):
     def test_a_line_cut_by_the_edges_is_trimmed(self):
         stretch = lyrics.cut_stretch([seg(8.0, 12.0, "cut at the start"), seg(34.0, 40.0, "cut at the end")], 10.0, 27.0)
         self.assertEqual([(s.start, s.end) for s in stretch], [(0.0, 2.0), (24.0, 27.0)])
+
+
+@unittest.skipUnless(HAS_FFMPEG, "ffmpeg is not installed")
+class SongClipTests(unittest.TestCase):
+    def test_cuts_the_stretch_and_fades_the_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            song = Path(tmp) / "song.m4a"
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=30", "-c:a", "aac", str(song)], check=True)
+            out = lyrics.song_clip(song, 5.0, 10.0, Path(tmp) / "clip.m4a")
+            length = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(out)], capture_output=True, text=True).stdout)
+            self.assertAlmostEqual(length, 10.0, delta=0.15)
+            tail = subprocess.run(["ffmpeg", "-ss", "9.7", "-i", str(out), "-af", "volumedetect", "-vn", "-f", "null", "-"], capture_output=True, text=True).stderr
+            body = subprocess.run(["ffmpeg", "-ss", "3", "-t", "1", "-i", str(out), "-af", "volumedetect", "-vn", "-f", "null", "-"], capture_output=True, text=True).stderr
+            level = lambda text: float(text.split("mean_volume:")[1].split("dB")[0])  # noqa: E731
+            self.assertLess(level(tail), level(body) - 6)  # faded out
+
+    def test_a_bad_file_is_an_error(self):
+        with self.assertRaises(lyrics.LyricsError):
+            lyrics.song_clip(Path("/no/such/song.m4a"), 0, 5, Path(tempfile.mkdtemp()) / "c.m4a")
 
 
 class LyricsFileTests(unittest.TestCase):
@@ -144,6 +199,8 @@ class GetLyricsTests(unittest.TestCase):
         heard = WindowTests.SONG
         got = lyrics.get_lyrics(spec(), Path("cache"), "small", 27.0, finder=lambda t, a, c: Path("song.m4a"), listener=lambda p, c, m: heard)
         self.assertEqual((got.title, got.artist, got.window_start), (TITLE, "Prinz", 9.0))
+        self.assertEqual(got.audio, Path("song.m4a"))
+        self.assertAlmostEqual(got.segments[-1].end, got.length, delta=lyrics.TAIL + 0.01)  # the last line ends the video
         self.assertEqual(got.segments[0].text, "do they let you hear me in heaven")
         self.assertEqual(got.segments[0].start, 1.0)
         self.assertTrue(any("check the spelling" in n for n in got.notes))
@@ -318,9 +375,12 @@ class EnglishFirstTests(unittest.TestCase):
 
 
 class MontageSourcingTests(unittest.TestCase):
-    def test_montage_queries_name_english_shows(self):
+    def test_montage_queries_name_no_show_or_film(self):
         queries = sourcing.montage_queries(spec())
-        self.assertTrue(queries and all("compilation" in q or "scenes" in q for q in queries))
+        self.assertTrue(queries and all("compilation" in q for q in queries))
+        text = " ".join(q.lower() for t in sourcing.THEMES for q in t.get("montage", []))
+        for title in ("stranger things", "avengers", "supernatural", "game of thrones", "marvel", "netflix"):
+            self.assertNotIn(title, text)  # the search finds the shows, they are not copied from anyone's edit
 
     def test_long_compilations_beat_short_scenes_in_montage_mode(self):
         long_video = Found("youtube", "l", "https://www.youtube.com/watch?v=l", "Max Mayfield emotional scenes compilation", "Fan", 480.0, 100_000, query="max mayfield emotional scenes")
@@ -328,6 +388,14 @@ class MontageSourcingTests(unittest.TestCase):
         self.assertEqual(sourcing.score(short, min_seconds=sourcing.MONTAGE_MIN_SECONDS, montage=True), -float("inf"))  # under the 90 s floor
         self.assertGreater(sourcing.score(long_video, min_seconds=sourcing.MONTAGE_MIN_SECONDS, montage=True), 0)
         self.assertLess(sourcing.score(long_video), sourcing.score(long_video, montage=True))  # "compilation" costs nothing in montage mode
+
+    def test_a_single_episode_or_interview_is_not_a_montage_source(self):
+        def f(title, channel="Fan"):
+            return Found("youtube", "x", "https://www.youtube.com/watch?v=x", title, channel, 300.0, 1_000_000, query="emotional goodbye scenes compilation")
+
+        good = f("Saddest TV Show Scenes Compilation")
+        for bad in ("Jeremy Clarkson's emotional goodbye - Last Episode of The Grand Tour", "Cast interview about emotional goodbye", "Emotional goodbye (full documentary)"):
+            self.assertGreater(sourcing.score(good, min_seconds=90, montage=True), sourcing.score(f(bad, "Prime Video"), min_seconds=90, montage=True) + 3, bad)
 
     def test_find_footage_montage_uses_youtube_and_montage_queries(self):
         seen = {}
@@ -365,6 +433,45 @@ class AutoMontageTests(unittest.TestCase):
         self.assertTrue(auto.montage_wanted(self.args(montage="on"), spec(footage_links=["x"]), "official_clip"))
 
 
+class MontageSourceChoiceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.args = mock.Mock(queries=None, count=1, no_find=False, max_mb=300, find_per_query=3)
+
+    def clip(self, name, duration=300.0):
+        from campaign_to_video.pick import Clip
+
+        return Clip(self.tmp / name, duration, 1920, 1080, True, 1000)
+
+    def test_a_used_source_triggers_a_new_search_and_the_new_one_is_taken(self):
+        old, new = self.clip("old.mp4"), self.clip("new.mp4", 420.0)
+        with mock.patch.object(sourcing, "find_footage") as find, mock.patch.object(auto.pick, "scan_clips", lambda f: [old, new] if find.called else [old]):
+            got = auto._montage_sources(self.args, spec(), self.tmp, None, {old.key})
+        find.assert_called_once()
+        self.assertTrue(find.call_args.kwargs["montage"])
+        self.assertEqual([c.path.name for c in got], ["new.mp4"])
+
+    def test_an_unused_source_is_used_without_searching(self):
+        fresh = self.clip("fresh.mp4")
+        with mock.patch.object(auto.pick, "scan_clips", lambda f: [fresh]), mock.patch.object(sourcing, "find_footage") as find:
+            got = auto._montage_sources(self.args, spec(), self.tmp, None, set())
+        find.assert_not_called()
+        self.assertEqual(len(got), 1)
+
+    def test_an_old_source_is_reused_only_when_the_search_finds_nothing(self):
+        old = self.clip("old.mp4")
+        with mock.patch.object(auto.pick, "scan_clips", lambda f: [old]), mock.patch.object(sourcing, "find_footage", side_effect=sourcing.SourcingError("nothing")):
+            with self.assertLogs("campaign_to_video", level="WARNING"):
+                got = auto._montage_sources(self.args, spec(), self.tmp, None, {old.key})
+        self.assertEqual([c.path.name for c in got], ["old.mp4"])
+
+    def test_short_videos_are_not_montage_sources(self):
+        with mock.patch.object(auto.pick, "scan_clips", lambda f: [self.clip("short.mp4", 30.0)]), mock.patch.object(sourcing, "find_footage", side_effect=sourcing.SourcingError("x")):
+            with self.assertLogs("campaign_to_video", level="WARNING"):
+                self.assertEqual(auto._montage_sources(self.args, spec(), self.tmp, None, set()), [])
+
+
 @unittest.skipUnless(HAS_FFMPEG, "ffmpeg is not installed")
 class MontageEndToEndTests(unittest.TestCase):
     def test_a_story_montage_with_lyric_captions(self):
@@ -394,25 +501,35 @@ class MontageEndToEndTests(unittest.TestCase):
 
             song = [seg(3.0, 7.0, "soft intro"), seg(10.0, 14.0, "do they let you hear me in heaven", [{"start": 10.0 + i * 0.5, "end": 10.5 + i * 0.5, "word": w} for i, w in enumerate("do they let you hear me in heaven".split())]),
                     seg(14.0, 18.0, "i hope you know"), seg(18.0, 22.0, "i would give anything"), seg(22.0, 26.0, "to hear your voice")]
+            song_file = root / "song.m4a"
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=330:duration=60", "-c:a", "aac", str(song_file)], check=True)
             out = io.StringIO()
-            with mock.patch.object(sourcing, "find_footage", fake_find), mock.patch.object(lyrics, "find_song", lambda t, a, c: Path("song.m4a")), \
+            with mock.patch.object(sourcing, "find_footage", fake_find), mock.patch.object(lyrics, "find_song", lambda t, a, c: song_file), \
                     mock.patch.object(lyrics, "listen", lambda p, c, m: song), contextlib.redirect_stdout(out):
-                code = cli.main([str(page), "--cache", str(root / "cache"), "--out", str(root / "out"), "--no-llm", "--no-transcribe", "--shots", "5", "--song-seconds", "20"])
+                code = cli.main([str(page), "--cache", str(root / "cache"), "--out", str(root / "out"), "--no-llm", "--no-transcribe", "--shots", "5", "--song-seconds", "12"])
             self.assertEqual(code, auto.EXIT_OK, out.getvalue())
             ready = root / "out" / "ready"
             videos = list(ready.glob("*.mp4"))
             self.assertEqual(len(videos), 1)
             info = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", str(videos[0])], capture_output=True, text=True).stdout)
-            self.assertAlmostEqual(float(info["format"]["duration"]), 20.0, delta=1.0)
+            # the stretch starts at 9.0 and ends just after the line that finishes nearest 12 s later: "i would give anything" ends at 22.0
+            self.assertAlmostEqual(float(info["format"]["duration"]), 22.0 - 9.0, delta=0.6)
+            streams = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", str(videos[0])], capture_output=True, text=True).stdout)["streams"]
+            self.assertIn("audio", [s["codec_type"] for s in streams])
+            level = subprocess.run(["ffmpeg", "-i", str(videos[0]), "-af", "volumedetect", "-vn", "-f", "null", "-"], capture_output=True, text=True).stderr
+            self.assertNotIn("mean_volume: -91", level)  # the song is in the file
             checklist = next(ready.glob("*.checklist.txt")).read_text()
             self.assertIn("HOW THIS VIDEO WAS MADE", checklist)
             self.assertIn("5 shots in time order", checklist)
             self.assertIn("by speech recognition", checklist)
-            self.assertIn("silent on purpose", checklist)
+            self.assertIn("set the original sound to zero", checklist)
             self.assertIn("compilation", checklist)
             plan = json.loads(next((root / "out" / "work").rglob("plan.json")).read_text())
             self.assertEqual(plan["hook_text"], "do they let you hear me in heaven")
-            self.assertEqual((plan["start"], round(plan["end"])), (0.0, 20))
+            self.assertEqual(plan["start"], 0.0)
+            work = json.loads(next((root / "out" / "work").rglob("lyrics.json")).read_text())
+            last = work["segments"][-1]
+            self.assertAlmostEqual(last["end"], plan["end"], delta=lyrics.TAIL + 0.1)  # the video ends right after the last sung line
 
 
 if __name__ == "__main__":

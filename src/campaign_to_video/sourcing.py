@@ -85,6 +85,10 @@ def foreign(text: str) -> bool:
     return bool(letters) and sum(1 for ch in letters if ord(ch) > 0x24F) / len(letters) > 0.3
 
 
+# A montage source must be a compilation of scenes. Single episodes, interviews and similar videos are not.
+MONTAGE_WORDS = ("compilation", "scenes", "moments", "montage", "tribute", "clips")
+MONTAGE_BAD_WORDS = ("episode", "interview", "documentary", "news", "highlights", "bloopers", "behind the scenes", "making of", "recap", "explained", "podcast", "stream", "live", "tour", "match", "game", "gameplay", "music video")
+
 # Themes: a pattern on the brief, the scenes to look for, and short on-screen lines that fit it.
 THEMES: List[Dict[str, Any]] = [
     {
@@ -98,13 +102,15 @@ THEMES: List[Dict[str, Any]] = [
             "he realizes she is gone movie scene",
             "sad crying scene cinematic",
         ],
+        # No show or film is named here: the search finds them. Compilations cover many titles, and a source that was
+        # used before is left out, so each run can bring a different mix of TV and movies.
         "montage": [
-            "stranger things max mayfield emotional scenes",
-            "tv show characters emotional goodbye scenes compilation",
             "saddest tv show scenes compilation",
-            "avengers endgame tony stark emotional scenes",
-            "supernatural dean castiel emotional scenes",
-            "emotional movie scenes losing someone compilation",
+            "most emotional movie scenes ever compilation",
+            "heartbreaking tv series goodbye scenes compilation",
+            "movie scenes about losing someone you love compilation",
+            "tv characters crying over a loss emotional scenes compilation",
+            "emotional movie goodbye scenes compilation",
         ],
         "lines": [
             "I still have your voicemail.",
@@ -274,8 +280,14 @@ def score(c: Found, used: Optional[set] = None, min_seconds: float = MIN_SECONDS
     s += max(0.0, 1.5 - 0.15 * c.position)  # the search engine's own ordering is a signal too
     if c.views > 0:
         s += min(3.0, math.log10(c.views + 1) / 2.5)
-    if c.official:
+    if montage:
+        if not any(w in title for w in MONTAGE_WORDS):
+            s -= 4.0  # not a compilation of scenes
+        s -= 3.0 * sum(1 for w in MONTAGE_BAD_WORDS if re.search(rf"\b{re.escape(w)}", title) and w not in c.query.lower())
+    if c.official and not montage:
         s += 2.0
+    elif montage:
+        pass  # an official channel's single upload is no better than a fan's compilation here
     elif c.channel and any(name in c.channel.lower() for name in CLIP_CHANNELS):
         s += 1.5
     if any(name in (c.channel + " " + c.title).lower() for name in WATERMARKED_CHANNELS):

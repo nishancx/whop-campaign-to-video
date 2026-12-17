@@ -28,6 +28,8 @@ log = logging.getLogger(__name__)
 
 DEFAULT_LENGTH = 27.0  # seconds of the song used for the video
 LEAD_IN = 1.0  # start this long before the title line so the hook is heard early
+MIN_VISIBLE = 0.6  # a line that shows for less than this is left out of the captions
+TAIL = 0.35  # keep the song this long after the last line, so the end is not clipped
 SONG_MAX_BYTES = 40 * 1024 * 1024
 BAD_SONG_WORDS = (
     "slowed", "sped up", "speed up", "reverb", "nightcore", "remix", "cover", "karaoke", "instrumental", "8d", "edit", "tiktok", "mashup",
@@ -47,6 +49,7 @@ class Lyrics:
     window_start: float = 0.0  # where the stretch starts in the song
     length: float = 0.0
     source: str = ""  # where the timing came from
+    audio: Optional[Path] = None  # the whole song file, when it was found
     notes: List[str] = field(default_factory=list)
 
     @property
@@ -165,20 +168,60 @@ def listen(path: Path, cache: Path, model: str, runner: Optional[Callable] = Non
     return [s for s in segments if s.text.strip()]
 
 
-def choose_window(segments: List[Segment], title: str, length: float = DEFAULT_LENGTH, song_end: Optional[float] = None) -> Tuple[float, float, bool]:
-    """(start, length, heard) for the stretch of song to use. `heard` says the title line was found."""
+def choose_window(
+    segments: List[Segment],
+    title: str,
+    length: float = DEFAULT_LENGTH,
+    song_end: Optional[float] = None,
+    min_len: float = 0.0,
+    max_len: Optional[float] = None,
+) -> Tuple[float, float, bool]:
+    """(start, length, heard) for the stretch of song to use.
+
+    The stretch starts in the quiet gap before the title line and ends just after a line has finished,
+    as close to `length` as the lines allow. It never ends in the middle of a sung line.
+    `heard` says the title line was found.
+    """
     if not segments:
         return 0.0, length, False
     end_of_song = song_end or max(s.end for s in segments) + 1.0
     ratios = [(_title_overlap(title, seg.text), seg) for seg in segments]
     top = max(r for r, _ in ratios)
-    best = next((seg for r, seg in ratios if top >= 0.5 and r >= top - 0.15), None)  # the earliest line that matches well
-    heard = best is not None
-    anchor = best.start if best else segments[0].start
-    start = max(0.0, anchor - LEAD_IN)
-    if start + length > end_of_song:
-        start = max(0.0, end_of_song - length)
-    return round(start, 2), round(min(length, end_of_song - start), 2), heard
+    index = next((i for i, (r, _seg) in enumerate(ratios) if top >= 0.5 and r >= top - 0.15), None)  # the earliest line that matches well
+    heard = index is not None
+    i = index or 0
+    anchor = segments[i]
+    start = max(0.0, anchor.start - LEAD_IN)
+    if i > 0 and segments[i - 1].end > start:
+        # do not start inside the line before: start in the gap, or at the new line when there is no gap
+        start = max(start, min(segments[i - 1].end + 0.05, anchor.start - 0.05))
+    floor = max(min_len + 1.0, 6.0)
+    ceiling = max_len - 0.5 if max_len else float("inf")
+    options = []  # (end of the video, which is a line end plus a short tail)
+    for n in range(i, len(segments)):
+        gap = (segments[n + 1].start - segments[n].end) if n + 1 < len(segments) else TAIL
+        end_here = segments[n].end + max(0.05, min(TAIL, gap - 0.05))  # never run into the next line
+        if floor <= end_here - start <= ceiling and end_here <= end_of_song:
+            options.append(end_here)
+    if options:
+        end = min(options, key=lambda e: abs(e - start - length))
+    else:
+        end = min(start + length, end_of_song)
+    return round(start, 2), round(end - start, 2), heard
+
+
+def song_clip(audio: Path, start: float, length: float, out: Path, fade: float = 0.4) -> Path:
+    """The chosen stretch of the song as an audio file, with a short fade at the end."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error", "-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", str(audio), "-vn",
+        "-af", f"afade=t=out:st={max(length - fade, 0):.3f}:d={fade}", "-c:a", "aac", "-b:a", "192k", str(out),
+    ]
+    try:
+        subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LyricsError(f"could not cut the song: {exc} {(getattr(exc, 'stderr', '') or '')[-200:]}") from exc
+    return out
 
 
 def cut_stretch(segments: List[Segment], start: float, length: float) -> List[Segment]:
@@ -186,8 +229,8 @@ def cut_stretch(segments: List[Segment], start: float, length: float) -> List[Se
     end = start + length
     out: List[Segment] = []
     for seg in segments:
-        if seg.end <= start or seg.start >= end:
-            continue
+        if min(seg.end, end) - max(seg.start, start) < MIN_VISIBLE:
+            continue  # only a sliver of this line is in the stretch
         words = []
         for w in seg.words or []:
             try:
@@ -257,9 +300,9 @@ def get_lyrics(
     heard = (listener or listen)(audio, cache, model)
     if not heard:
         raise LyricsError("the song was found but no words could be heard in it; pass --lyrics-file")
-    start, span, found = choose_window(heard, title, length)
+    start, span, found = choose_window(heard, title, length, min_len=spec.min_len or 0.0, max_len=spec.max_len)
     stretch = cut_stretch(heard, start, span)
     notes = [f"lyrics were heard in the song ({audio.name}) by speech recognition; check the spelling"]
     if not found:
         notes.append("the title line was not heard clearly; check that the title hook is in the video")
-    return Lyrics(title, artist, stretch, start, span, f"the song audio ({audio.name})", notes)
+    return Lyrics(title, artist, stretch, start, span, f"the song audio ({audio.name})", audio, notes)

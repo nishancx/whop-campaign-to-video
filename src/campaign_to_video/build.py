@@ -43,6 +43,7 @@ class Word:
     start: float
     end: float
     text: str
+    line: int = 0  # the transcript line (sentence) the word belongs to
 
 
 @dataclass
@@ -103,7 +104,7 @@ def probe(path: Path) -> Dict[str, float]:
 def words_from_segments(segments: List[Segment], start: float, end: float) -> List[Word]:
     """Word timings inside [start, end], shifted so the clip starts at 0."""
     words: List[Word] = []
-    for seg in segments:
+    for line, seg in enumerate(segments):
         if seg.end <= start or seg.start >= end:
             continue
         if seg.words:
@@ -113,7 +114,7 @@ def words_from_segments(segments: List[Segment], start: float, end: float) -> Li
                 except (KeyError, TypeError, ValueError):
                     continue
                 if wt and we > start and ws < end:
-                    words.append(Word(max(ws, start) - start, min(we, end) - start, wt))
+                    words.append(Word(max(ws, start) - start, min(we, end) - start, wt, line))
         else:
             tokens = seg.text.split()
             if not tokens:
@@ -122,18 +123,35 @@ def words_from_segments(segments: List[Segment], start: float, end: float) -> Li
             for i, tok in enumerate(tokens):
                 ws, we = seg.start + i * step, seg.start + (i + 1) * step
                 if we > start and ws < end:
-                    words.append(Word(max(ws, start) - start, min(we, end) - start, tok))
+                    words.append(Word(max(ws, start) - start, min(we, end) - start, tok, line))
     return words
 
 
 def caption_events(words: List[Word], chunk: int = 3) -> List[CaptionEvent]:
-    """Show up to `chunk` words at once with the spoken word highlighted."""
+    """Show up to `chunk` words at once with the spoken word highlighted.
+
+    A group never holds words from two lines, so a caption never shows the end of one sentence with the
+    start of the next. A long line is split into equal parts (7 words with chunk 3 gives 3, 2 and 2).
+    """
     events: List[CaptionEvent] = []
-    for base in range(0, len(words), chunk):
-        group = words[base : base + chunk]
-        for i, w in enumerate(group):
-            end = group[i + 1].start if i + 1 < len(group) else w.end
-            events.append(CaptionEvent(w.start, max(end, w.start + 0.05), [g.text for g in group], i))
+    lines: List[List[Word]] = []
+    for w in words:
+        if lines and lines[-1][0].line == w.line:
+            lines[-1].append(w)
+        else:
+            lines.append([w])
+    for line in lines:
+        parts = -(-len(line) // chunk)  # ceiling
+        base_size, extra = divmod(len(line), parts)
+        sizes = [base_size + 1] * extra + [base_size] * (parts - extra)  # the longer parts come first
+        groups, at = [], 0
+        for size in sizes:
+            groups.append(line[at : at + size])
+            at += size
+        for group in groups:
+            for i, w in enumerate(group):
+                end = group[i + 1].start if i + 1 < len(group) else w.end
+                events.append(CaptionEvent(w.start, max(end, w.start + 0.05), [g.text for g in group], i))
     return events
 
 
@@ -297,7 +315,7 @@ def remap_words(words: List[Word], keeps: List[Interval]) -> List[Word]:
         offset = 0.0
         for ks, ke in keeps:
             if ks <= w.start <= ke:
-                out.append(Word(offset + (w.start - ks), offset + (min(w.end, ke) - ks), w.text))
+                out.append(Word(offset + (w.start - ks), offset + (min(w.end, ke) - ks), w.text, w.line))
                 break
             offset += ke - ks
     return out

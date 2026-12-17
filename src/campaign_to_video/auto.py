@@ -186,12 +186,14 @@ def montage_wanted(args: Any, spec: CampaignSpec, archetype: str) -> bool:
     return archetype == "sound_edit" and not spec.footage_links and not args.footage_dir and not args.no_find
 
 
-def _montage_sources(args: Any, spec: CampaignSpec, folder: Path, llm: Any) -> List[pick.Clip]:
-    """Long videos to cut a montage from: ones already in the folder, else found by search."""
-    def long_clips() -> List[pick.Clip]:
-        return [c for c in pick.scan_clips(folder) if c.duration >= sourcing.MONTAGE_MIN_SECONDS]
+def _montage_sources(args: Any, spec: CampaignSpec, folder: Path, llm: Any, used: Optional[set] = None) -> List[pick.Clip]:
+    """Long videos to cut a montage from. Ones not used before come first; if there are none, search for new ones."""
+    used = used or set()
 
-    clips = long_clips()
+    def long_clips(unused_only: bool) -> List[pick.Clip]:
+        return [c for c in pick.scan_clips(folder) if c.duration >= sourcing.MONTAGE_MIN_SECONDS and not (unused_only and c.key in used)]
+
+    clips = long_clips(True)
     if not clips and not args.no_find:
         known = set()
         try:
@@ -207,7 +209,7 @@ def _montage_sources(args: Any, spec: CampaignSpec, folder: Path, llm: Any) -> L
             )
         except sourcing.SourcingError as exc:
             log.warning("%s", exc)
-        clips = long_clips()
+        clips = long_clips(True) or long_clips(False)  # reuse an old source only when nothing new could be found
     clips.sort(key=lambda c: abs(c.duration - sourcing.MONTAGE_IDEAL_SECONDS))
     return clips
 
@@ -223,10 +225,9 @@ def run_montage(args: Any, spec: CampaignSpec, raw: Dict[str, Any], url: str, ll
         log.warning("no lyric captions: %s", exc)
     length = lyric.length if lyric else args.song_seconds
     length = max(length, (spec.min_len or 0.0) + 1.0)
-    clips = _montage_sources(args, spec, folder, llm)
     used = pick.load_used(args.cache, spec.campaign_id)
-    fresh = [c for c in clips if c.key not in used] or clips
-    chosen = fresh[: max(args.count, 1)]
+    clips = _montage_sources(args, spec, folder, llm, used)
+    chosen = clips[: max(args.count, 1)]
     if not chosen:
         print("\nNo long video was found to cut a story from. Put a compilation in this folder, or pass --queries:")
         print(f"  {folder}")
@@ -242,8 +243,14 @@ def run_montage(args: Any, spec: CampaignSpec, raw: Dict[str, Any], url: str, ll
         print(f"      {clip.path.name} ({clip.duration:.0f}s): {args.shots} shots in time order", flush=True)
         work = args.out / "work" / spec.campaign_id / f"{index}-{slugify(clip.path.stem, 30)}"
         work.mkdir(parents=True, exist_ok=True)
+        song = None
+        if lyric and lyric.audio and not args.silent:
+            try:
+                song = lyrics.song_clip(lyric.audio, lyric.window_start, length, work / "song.m4a")
+            except lyrics.LyricsError as exc:
+                log.warning("the video will be silent: %s", exc)
         try:
-            story, picks = montage.make_story_clip(clip.path, work / "story.mp4", length, args.shots)
+            story, picks = montage.make_story_clip(clip.path, work / "story.mp4", length, args.shots, audio=song)
         except montage.MontageError as exc:
             log.warning("no montage from %s: %s", clip.path.name, exc)
             continue
@@ -263,7 +270,10 @@ def run_montage(args: Any, spec: CampaignSpec, raw: Dict[str, Any], url: str, ll
             continue
         notes = [f"a story of {len(picks)} shots in time order, cut from the compilation named below"]
         notes += lyric.notes if lyric else ["no lyric captions were made; add them by hand if the brief wants lyrics"]
-        notes.append("the file is silent on purpose: add the official sound in the posting app")
+        if song:
+            notes.append("the song's audio is in the file, cut at the end of a sung line. In the posting app pick the official sound and set the original sound to zero, so only one song plays")
+        else:
+            notes.append("the file is silent: add the official sound in the posting app")
         made.append(_deliver(work, ready, f"{base_name}-{index}", spec, sourcing.source_for(clip.path.parent, clip.path.name), notes))
     pick.save_used(args.cache, spec.campaign_id, used)
     return _finish(args, made, started)

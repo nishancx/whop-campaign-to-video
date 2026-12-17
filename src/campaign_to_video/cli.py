@@ -74,6 +74,7 @@ def _parser() -> argparse.ArgumentParser:
                     help="story montage for sound edits: several shots in order from one long video, with the song's lyrics. auto uses it for sound edits with no footage in the brief")
     au.add_argument("--shots", type=int, default=8, help="how many shots in a story montage")
     au.add_argument("--song-seconds", type=float, default=27.0, help="length of the montage")
+    au.add_argument("--silent", action="store_true", help="make the montage without the song's audio")
     au.add_argument("--lyrics-file", type=Path, help="your own lyrics, one line each (optionally '0:04 line'); replaces listening to the song")
     au.add_argument("--link-limit", type=int, default=3, help="most brief links to download")
     au.add_argument("--files-per-folder", type=int, default=download.DEFAULT_FOLDER_FILES, help="most videos taken from one Drive folder")
