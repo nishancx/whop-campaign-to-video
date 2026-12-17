@@ -109,7 +109,7 @@ def run_checks(
     ret = plan.retention
     if ret:
         longest = float(ret.get("max_unchanged_seconds", 0.0))
-        checks.append(Check("picture_changes_every_3s", longest <= 3.0, f"longest unchanged shot {longest:.1f}s"))
+        checks.append(Check("picture_changes_every_3s", round(longest, 1) <= 3.0, f"longest unchanged shot {longest:.1f}s"))
     if spec.watermark_required:
         wm = plan.watermark
         if wm:

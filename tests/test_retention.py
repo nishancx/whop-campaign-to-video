@@ -327,6 +327,10 @@ class QATests(unittest.TestCase):
     def test_applied_but_too_slow_fails(self):
         self.assertFalse(self.check({"max_unchanged_seconds": 4.2, "zoom_changes": 3}).ok)
 
+    def test_a_shot_of_exactly_three_seconds_passes_despite_rounding(self):
+        self.assertTrue(self.check({"max_unchanged_seconds": 3.0004, "zoom_changes": 5}).ok)
+        self.assertFalse(self.check({"max_unchanged_seconds": 3.06, "zoom_changes": 5}).ok)
+
     def test_not_applied_adds_no_check(self):
         self.assertIsNone(self.check(None))
 

@@ -416,6 +416,15 @@ class RealFootageTests(unittest.TestCase):
         on = found(vid="n", title="Sad crying cinema moment", query="sad crying cinema")
         self.assertGreater(sourcing.score(on), sourcing.score(off) + 3)
 
+    def test_channels_that_burn_in_a_logo_rank_below_clean_ones(self):
+        clean = found(vid="c", channel="Some Film Fan")
+        for channel in ("Movieclips", "FilmSelect Trailer", "Fandango Movieclips"):
+            self.assertGreater(sourcing.score(clean), sourcing.score(found(vid="m", channel=channel)) + 3, channel)
+        self.assertGreater(sourcing.score(clean), sourcing.score(found(vid="t", channel="Someone", title="Final goodbye scene | Movieclips")) + 3)
+
+    def test_movieclips_is_not_searched_as_a_studio(self):
+        self.assertNotIn("Movieclips", sourcing.STUDIO_CHANNELS)
+
     def test_official_channels_rank_higher(self):
         plain, official = found(vid="1", channel="Someone"), found(vid="2", channel="Someone")
         official.official = True

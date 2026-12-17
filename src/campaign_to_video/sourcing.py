@@ -40,12 +40,14 @@ DEFAULT_MAX_BYTES = 300 * 1024 * 1024  # smaller than a brief's own footage: thi
 
 # Official studio, streamer and clip channels. Their clips are real productions in full resolution.
 STUDIO_CHANNELS = [
-    "Movieclips", "netflix", "WarnerBros", "UniversalPictures", "SonyPictures", "ParamountPictures", "HBO", "primevideo",
-    "20thCenturyStudios", "LionsgateMovies", "A24", "appletv", "hulu", "paramountplus", "DisneyPlus", "NBC", "WarnerBrosEntertainment", "FilmSelect",
+    "netflix", "WarnerBros", "UniversalPictures", "SonyPictures", "ParamountPictures", "HBO", "primevideo",
+    "20thCenturyStudios", "LionsgateMovies", "A24", "appletv", "hulu", "paramountplus", "DisneyPlus", "NBC", "WarnerBrosEntertainment",
 ]
 DEFAULT_STUDIOS = 8  # how many of them one search asks
 STUDIO_QUERIES = 2  # and with how many search phrases
-CLIP_CHANNELS = ("movieclips", "fandango movieclips", "rotten tomatoes", "netflix", "warner bros", "hbo", "a24", "universal pictures",
+# Clip channels that burn their logo into the picture. The briefs reject watermarked clips, so these rank low.
+WATERMARKED_CHANNELS = ("movieclips", "fandango", "filmselect", "rotten tomatoes", "clipzone", "binge society", "zero media")
+CLIP_CHANNELS = ("netflix", "warner bros", "hbo", "a24", "universal pictures",
                  "sony pictures", "paramount", "20th century", "lionsgate", "prime video", "apple tv", "hulu", "disney", "nbc")
 
 # Words that say a video is AI-generated. A video that does not say so cannot be told apart this way.
@@ -239,6 +241,8 @@ def score(c: Found, used: Optional[set] = None, min_seconds: float = MIN_SECONDS
         s += 2.0
     elif c.channel and any(name in c.channel.lower() for name in CLIP_CHANNELS):
         s += 1.5
+    if any(name in (c.channel + " " + c.title).lower() for name in WATERMARKED_CHANNELS):
+        s -= 4.0
     if c.height >= 1080 or c.width >= 1080:
         s += 1.0
     s -= 2.0 * sum(1 for bad in BAD_WORDS if bad in title)
