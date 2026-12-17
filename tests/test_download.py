@@ -166,6 +166,29 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.dest.iterdir()), names)  # zip removed, no scripts kept
         self.assertFalse((self.dest.parent / "evil.mp4").exists())
 
+    def test_empty_folder_is_explained(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("Shared Folder/", "")  # what Dropbox sends for an empty shared folder
+        cand = download.classify("https://www.dropbox.com/scl/fo/abc/def?rlkey=k")
+        with self.assertRaises(download.DownloadError) as ctx:
+            download.download(cand, self.dest, opener=opener_for(buf.getvalue(), {"Content-Type": "application/zip"}))
+        self.assertIn("empty", str(ctx.exception))
+        self.assertEqual(list(self.dest.glob("*")), [])
+
+    def test_folder_without_videos_names_what_it_holds(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("notes.txt", "text")
+            zf.writestr("brief.pdf", "pdf")
+        cand = download.classify("https://www.dropbox.com/scl/fo/abc/def?rlkey=k")
+        with self.assertRaises(download.DownloadError) as ctx:
+            download.download(cand, self.dest, opener=opener_for(buf.getvalue(), {"Content-Type": "application/zip"}))
+        message = str(ctx.exception)
+        self.assertIn("2 file(s) but no video files", message)
+        self.assertIn(".pdf", message)
+        self.assertIn(".txt", message)
+
     def test_name_collisions_get_suffix(self):
         cand = download.classify("https://www.dropbox.com/scl/fi/a/b.mp4")
         headers = {"Content-Type": "video/mp4", "Content-Disposition": 'attachment; filename="same.mp4"'}

@@ -181,14 +181,26 @@ def _stream(cand: Candidate, dest_dir: Path, max_bytes: int, opener: Optional[Op
     return target
 
 
+def _empty_archive_reason(seen: List[str]) -> str:
+    """Say why a downloaded folder gave no video, so the user knows whether to look elsewhere."""
+    if not seen:
+        return "the folder downloaded but it is empty (the brand may have removed the footage, or the link is private)"
+    kinds = ", ".join(sorted(set(seen))[:6])
+    return f"the folder has {len(seen)} file(s) but no video files (found: {kinds})"
+
+
 def _extract_videos(archive: Path, dest_dir: Path, max_bytes: int) -> List[Path]:
     """Extract only video files from a zip, flattening names. Everything else is ignored."""
     out: List[Path] = []
+    seen: List[str] = []  # file types in the archive that were not videos
     total = 0
     try:
         with zipfile.ZipFile(archive) as zf:
             for info in zf.infolist():
-                if info.is_dir() or Path(info.filename).suffix.lower() not in VIDEO_EXTS:
+                if info.is_dir():
+                    continue
+                if Path(info.filename).suffix.lower() not in VIDEO_EXTS:
+                    seen.append(Path(info.filename).suffix.lower() or "(no extension)")
                     continue
                 total += info.file_size
                 if total > max_bytes:
@@ -201,6 +213,8 @@ def _extract_videos(archive: Path, dest_dir: Path, max_bytes: int) -> List[Path]
         raise DownloadError(f"{archive.name} is not a valid zip: {exc}") from exc
     finally:
         archive.unlink(missing_ok=True)
+    if not out:
+        raise DownloadError(_empty_archive_reason(seen))
     return out
 
 
