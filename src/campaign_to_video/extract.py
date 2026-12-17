@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from .llm import LLMClient, LLMError, parse_json_object
+from . import reach
 from .models import CampaignSpec
 
 log = logging.getLogger(__name__)
@@ -351,6 +352,9 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         disclosure=disclosure,
         tags=mentions,
         banned_words=_dedupe(banned + forbidden_tags),
+        description=(raw.get("description") or "")[:400],
+        categories=list(raw.get("categories") or []),
+        target_regions=reach.extract_regions(text),
         caption_keywords=_caption_keywords(text),
         caption_examples=_caption_examples(text),
         hook_examples=_hook_examples(text),

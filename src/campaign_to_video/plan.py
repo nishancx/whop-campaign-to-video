@@ -98,8 +98,12 @@ def ensure_keywords(spec: CampaignSpec, body: str) -> str:
     return f"{body.rstrip()} | {spec.caption_keywords[0]}".strip(" |")
 
 
-def build_caption(spec: CampaignSpec, body: str) -> str:
-    """Body, required phrases, then disclosure and hashtags, then tags."""
+def build_caption(spec: CampaignSpec, body: str, extras: Optional[List[str]] = None) -> str:
+    """Body, required phrases, then disclosure, required hashtags and reach tags, then handles.
+
+    `extras` are reach hashtags we add. They go after the tags the brief requires, and they are
+    dropped when the brief allows no other hashtags.
+    """
     lines = [body.strip()] if body.strip() else []
     lines += spec.required_text
     mentions = ["@" + t for t in spec.tags]
@@ -109,22 +113,23 @@ def build_caption(spec: CampaignSpec, body: str) -> str:
     for tag in disclosure + hashtags:
         if tag.lower() not in (t.lower() for t in tags):
             tags.append(tag)
+    extra = [] if spec.no_other_hashtags else [e for e in (extras or []) if e.lower() not in (t.lower() for t in tags)]
     if spec.disclosure_own_line and disclosure:
         # The disclosure stands alone, straight after the caption text. Handles go in the text.
         if mentions:
             lines.append(" ".join(mentions))
         lines.append(" ".join(disclosure))
-        rest = [t for t in tags if t not in disclosure]
+        rest = [t for t in tags if t not in disclosure] + extra
         if rest:
             lines.append(" ".join(rest))
         return "\n".join(lines)
     if spec.hashtags_last:
-        # Briefs that say "end with #tags" need the hashtags as the final words.
+        # Briefs that say "end with #tags" need the required hashtags as the final words.
         if mentions:
             lines.append(" ".join(mentions))
-        tail = tags
+        tail = extra + tags
     else:
-        tail = tags + mentions
+        tail = tags + extra + mentions
     if tail:
         lines.append(" ".join(tail))
     return "\n".join(lines)
@@ -132,7 +137,7 @@ def build_caption(spec: CampaignSpec, body: str) -> str:
 
 _GENERIC_NAME_WORDS = {
     "clip", "clips", "clipping", "campaign", "official", "edits", "edit", "repost", "reposts", "repository",
-    "slideshow", "slideshows", "ugc", "viral", "kliping",
+    "slideshow", "slideshows", "ugc", "viral", "kliping", "basic", "new", "general", "main", "test",
 }
 _SPORTS = re.compile(r"\b(?:sports?|match|rallies|rally|highlights?|league|game|goal|pickleball|football|soccer)\b", re.I)
 _MUSIC = re.compile(r"\b(?:music|song|sound|track|album|single|remix|lyrics?)\b", re.I)
@@ -147,7 +152,14 @@ def subject_from_spec(spec: CampaignSpec) -> str:
         return after_colon.group(1)
     head = re.split(r"[:|\-–—]|\bx\b", spec.name)[0]
     words = [w for w in re.findall(r"[\w'’]+", head) if w.lower() not in _GENERIC_NAME_WORDS]
-    return " ".join(words[:3]).strip()
+    if words:
+        return " ".join(words[:3]).strip()
+    # The name says nothing ("Basic Clipping"): a disclosure tag such as #forgeguipartner names the brand.
+    for tag in spec.disclosure:
+        brand = re.sub(r"(?i)(?:partner|sponsored|ad)$", "", tag.lstrip("#"))
+        if len(brand) >= 4:
+            return brand.title()
+    return ""
 
 
 def descriptive_hooks(spec: CampaignSpec) -> List[str]:
@@ -208,6 +220,7 @@ def deterministic_plan(
     duration: float,
     footage: Optional[Path] = None,
     overlays: str = "auto",
+    extras: Optional[List[str]] = None,
 ) -> VideoPlan:
     start, end = pick_window(segments, spec.min_len, spec.max_len, duration)
     if duration:
@@ -244,7 +257,8 @@ def deterministic_plan(
         source="deterministic",
         notes=notes,
     )
-    plan.caption = build_caption(spec, plan.caption_body)
+    plan.extra_hashtags = [] if spec.no_other_hashtags else list(extras or [])
+    plan.caption = build_caption(spec, plan.caption_body, plan.extra_hashtags)
     return plan
 
 
@@ -256,9 +270,10 @@ def llm_plan(
     client: LLMClient,
     footage: Optional[Path] = None,
     overlays: str = "auto",
+    extras: Optional[List[str]] = None,
 ) -> VideoPlan:
     """One Claude call. Invalid output falls back to the deterministic plan."""
-    base = deterministic_plan(spec, archetype, segments, duration, footage, overlays)
+    base = deterministic_plan(spec, archetype, segments, duration, footage, overlays, extras)
     transcript = "\n".join(f"[{s.start:.1f}-{s.end:.1f}] {s.text}" for s in segments)[:6000]
     system = (
         "You plan one short vertical video. Reply with one JSON object only. "
@@ -316,5 +331,6 @@ def llm_plan(
     )
     if not plan.overlays:
         plan.hook_text = ""  # the footage's own text is the hook
-    plan.caption = build_caption(spec, body)
+    plan.extra_hashtags = base.extra_hashtags
+    plan.caption = build_caption(spec, body, plan.extra_hashtags)
     return plan

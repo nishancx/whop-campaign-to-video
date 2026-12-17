@@ -57,6 +57,10 @@ class CampaignSpec:
     watermark_required: bool = False  # a brand logo or watermark must stay visible
     watermark_file: str = ""  # asset name the brief gives, such as cnpl_icon.png
     watermark_position: str = ""  # corner the brief asks for, if any
+    # context for reach planning
+    description: str = ""  # first part of the campaign description
+    categories: List[str] = field(default_factory=list)  # the platform's own category names
+    target_regions: List[str] = field(default_factory=list)  # country codes the brief names, such as US, CA
     # audience
     language: str = "en"
     tier1_percent: Optional[float] = None
@@ -93,6 +97,7 @@ class VideoPlan:
     overlays: bool = True  # draw our hook and captions; off when the footage already has text
     watermark: Optional[Dict[str, Any]] = None  # file, position, scale, opacity of the logo applied
     retention: Optional[Dict[str, Any]] = None  # dead-air cuts and zoom changes applied
+    extra_hashtags: List[str] = field(default_factory=list)  # reach tags we added after the required ones
     source: str = "deterministic"  # "deterministic" | "claude"
     notes: List[str] = field(default_factory=list)
 

@@ -93,6 +93,12 @@ def run_checks(
     hits = [b for b in spec.banned_words if re.search(rf"(?<!\w){re.escape(b)}(?!\w)", visible, re.I)]
     checks.append(Check("banned_words", not hits, ", ".join(hits) or "none"))
     checks.append(Check("caption_length", len(caption) <= MAX_CAPTION, f"{len(caption)} chars"))
+    if plan.extra_hashtags:
+        # Reach tags must stay inside the hashtag budget unless the brief itself asks for more.
+        total = len(re.findall(r"#\w+", caption))
+        required = len(spec.disclosure) + len(spec.required_hashtags)
+        limit = max(5, required)
+        checks.append(Check("hashtag_budget", total <= limit, f"{total} hashtags (limit {limit})"))
 
     ret = plan.retention
     if ret:

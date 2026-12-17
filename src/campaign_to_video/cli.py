@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from . import download, extract, ingest, plan as planner, qa, retention, transcribe
+from . import download, extract, ingest, plan as planner, qa, reach, retention, transcribe
 from . import build
 from .build import BuildError, Watermark, build_video, probe
 from .llm import claude_client, qwen_client
@@ -36,6 +36,9 @@ def _parser() -> argparse.ArgumentParser:
         "--overlays", choices=("auto", "on", "off"), default="auto",
         help="our hook and captions; auto turns them off when the footage already has text",
     )
+    mv.add_argument("--reach", choices=("on", "off"), default="on", help="add reach hashtags and write a posting plan")
+    mv.add_argument("--max-hashtags", type=int, default=reach.DEFAULT_MAX_HASHTAGS, help="hashtag budget for the caption")
+    mv.add_argument("--regions", help="comma list of country codes such as US,UK,CA; default from the brief")
     mv.add_argument(
         "--retention", choices=("auto", "on", "off"), default="auto",
         help="cut dead air and add punch-in zooms; auto leaves footage that already has on-screen text alone",
@@ -199,14 +202,22 @@ def make_video(args: argparse.Namespace) -> int:
         log.error("%s", exc)
         return 4
 
+    reach_plan = None
+    extras: List[str] = []
+    if args.reach == "on":
+        regions = [r.strip() for r in args.regions.split(",") if r.strip()] if args.regions else None
+        reach_plan = reach.build_reach_plan(
+            spec, planner.subject_from_spec(spec), regions=regions, max_hashtags=args.max_hashtags
+        )
+        extras = reach_plan["hashtags"]["extra"]
     video_plan = planner.deterministic_plan(
-        spec, result.archetype, segments, info["duration"], args.footage, args.overlays
+        spec, result.archetype, segments, info["duration"], args.footage, args.overlays, extras
     )
     if args.llm:
         claude = claude_client()
         if claude:
             video_plan = planner.llm_plan(
-                spec, result.archetype, segments, info["duration"], claude, args.footage, args.overlays
+                spec, result.archetype, segments, info["duration"], claude, args.footage, args.overlays, extras
             )
         else:
             log.warning("--llm set but ANTHROPIC_API_KEY is missing; using the deterministic plan")
@@ -245,6 +256,11 @@ def make_video(args: argparse.Namespace) -> int:
     report = qa.summarise(qa.run_checks(spec, video_plan, final_info, spoken, language, video_path), spec, video_plan)
     _write(out_dir / "plan.json", json.dumps(video_plan.to_dict(), indent=2, ensure_ascii=False))
     _write(out_dir / "caption.txt", video_plan.caption + "\n")
+    if reach_plan:
+        _write(out_dir / "reach.json", json.dumps(reach_plan, indent=2, ensure_ascii=False))
+        first = next((w for w in reach_plan["posting_windows"] if w["slots"]), None)
+        if first:
+            log.info("reach: extra tags %s; first window %s %s", reach_plan["hashtags"]["extra"] or "none", first["label"], first["slots"][0]["local"])
     _write(out_dir / "qa.json", json.dumps(report, indent=2))
     print(f"video={video_path} qa_passed={report['passed']}")
     return 0 if report["passed"] else 1
