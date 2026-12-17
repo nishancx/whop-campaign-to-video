@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import cli, download, extract, ingest, pick, reach, transcribe
+from . import cli, download, extract, ingest, pick, reach, sourcing, transcribe
 from .llm import build_client
 from .models import CampaignSpec
 from .route import route
@@ -91,8 +91,15 @@ def _posting_window(work: Path) -> str:
     return ""
 
 
-def _write_checklist(path: Path, spec: CampaignSpec, report: Dict[str, Any], window: str) -> None:
+def _write_checklist(path: Path, spec: CampaignSpec, report: Dict[str, Any], window: str, source: Optional[Dict[str, Any]] = None) -> None:
     lines = [f"{spec.name}", ""]
+    if source:
+        lines += [
+            "FOOTAGE WAS FOUND BY SEARCH (licence not checked; skipped any video that says it is AI-generated, but cannot see AI footage that does not say so):",
+            f"  - {source.get('title') or source.get('id')}",
+            f"  - {source.get('channel') or 'unknown channel'} on {source.get('provider')}: {source.get('url')}",
+            "",
+        ]
     failed = [c for c in report.get("checks", []) if not c.get("ok")]
     if failed:
         lines.append("FAILED CHECKS (fix before posting):")
@@ -105,14 +112,14 @@ def _write_checklist(path: Path, spec: CampaignSpec, report: Dict[str, Any], win
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _deliver(work: Path, ready: Path, base: str, spec: CampaignSpec) -> Made:
+def _deliver(work: Path, ready: Path, base: str, spec: CampaignSpec, source: Optional[Dict[str, Any]] = None) -> Made:
     ready.mkdir(parents=True, exist_ok=True)
     video, caption, checklist = ready / f"{base}.mp4", ready / f"{base}.txt", ready / f"{base}.checklist.txt"
     shutil.copy2(work / "video.mp4", video)
     shutil.copy2(work / "caption.txt", caption)
     report = json.loads((work / "qa.json").read_text(encoding="utf-8"))
     window = _posting_window(work)
-    _write_checklist(checklist, spec, report, window)
+    _write_checklist(checklist, spec, report, window, source)
     from .build import probe
 
     return Made(
@@ -121,22 +128,48 @@ def _deliver(work: Path, ready: Path, base: str, spec: CampaignSpec) -> Made:
     )
 
 
-def _get_footage(args: Any, spec: CampaignSpec, folder: Path) -> List[pick.Clip]:
+def _search_footage(args: Any, spec: CampaignSpec, folder: Path, llm: Any) -> None:
+    """Find footage by search, when the brief gives none or the user asks for more."""
+    if spec.provided_footage_only or spec.official_footage_only:
+        log.warning("the brief says to use only the footage it provides, so no footage is searched for")
+        return
+    known = set()
+    try:
+        known = {str(r.get("id")) for r in json.loads((folder / "sources.json").read_text(encoding="utf-8"))}
+    except (OSError, json.JSONDecodeError):
+        pass
+    queries = [q.strip() for q in args.queries.split(";") if q.strip()] if args.queries else None
+    want = max(args.count, 1) + (1 if args.count > 1 else 0)
+    print("      the brief gives no footage: searching for it", flush=True)
+    try:
+        sourcing.find_footage(
+            spec, folder, want, llm=llm, queries=queries, used=known,
+            max_bytes=min(args.max_mb, sourcing.DEFAULT_MAX_BYTES // (1024 * 1024)) * 1024 * 1024,
+            per_query=args.find_per_query,
+        )
+    except sourcing.SourcingError as exc:
+        log.warning("%s", exc)
+
+
+def _get_footage(args: Any, spec: CampaignSpec, folder: Path, llm: Any = None) -> List[pick.Clip]:
     clips = pick.scan_clips(folder)
-    if clips or args.no_download or args.footage_dir:
-        return clips
-    candidates = download.plan_downloads(spec.footage_links)
-    todo = [c for c in candidates if c.supported][: max(args.link_limit, 0)]
-    for cand in todo:
-        print(f"      downloading {cand.kind}: {cand.url[:80]}", flush=True)
-        try:
-            download.download(cand, folder, args.max_mb * 1024 * 1024, max_files=args.files_per_folder)
-        except download.DownloadError as exc:
-            log.warning("%s", exc)
-    for cand in candidates:
-        if not cand.supported:
-            log.warning("cannot download automatically (%s): %s", cand.note or cand.kind, cand.url[:100])
-    return pick.scan_clips(folder)
+    if not clips and not args.no_download and not args.footage_dir:
+        candidates = download.plan_downloads(spec.footage_links)
+        todo = [c for c in candidates if c.supported][: max(args.link_limit, 0)]
+        for cand in todo:
+            print(f"      downloading {cand.kind}: {cand.url[:80]}", flush=True)
+            try:
+                download.download(cand, folder, args.max_mb * 1024 * 1024, max_files=args.files_per_folder)
+            except download.DownloadError as exc:
+                log.warning("%s", exc)
+        for cand in candidates:
+            if not cand.supported:
+                log.warning("cannot download automatically (%s): %s", cand.note or cand.kind, cand.url[:100])
+        clips = pick.scan_clips(folder)
+    if (args.find or not clips) and not args.no_find and not args.footage_dir:
+        _search_footage(args, spec, folder, llm)
+        clips = pick.scan_clips(folder)
+    return clips
 
 
 def _print_no_footage(spec: CampaignSpec, folder: Path) -> None:
@@ -215,7 +248,7 @@ def run_auto(args: Any) -> int:
 
     folder = args.footage_dir or (args.cache / "footage" / spec.campaign_id)
     _step(3, total, "Getting footage")
-    clips = _get_footage(args, spec, folder)
+    clips = _get_footage(args, spec, folder, llm)
     if not clips:
         _print_no_footage(spec, folder)
         return EXIT_NO_FOOTAGE
@@ -255,7 +288,7 @@ def run_auto(args: Any) -> int:
         if not (work / "video.mp4").is_file():
             log.warning("no video came from %s (exit code %s)", clip.path.name, code)
             continue
-        made.append(_deliver(work, ready, f"{base_name}-{index}", spec))
+        made.append(_deliver(work, ready, f"{base_name}-{index}", spec, sourcing.source_for(clip.path.parent, clip.path.name)))
     pick.save_used(args.cache, spec.campaign_id, used)
 
     _step(5, total, "Done")

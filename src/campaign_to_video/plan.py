@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import energy
+from . import energy, sourcing
 from .llm import LLMClient, LLMError, ask_json, parse_json_object
 from .models import CampaignSpec, Segment, VideoPlan
 
@@ -174,6 +174,9 @@ def subject_from_spec(spec: CampaignSpec) -> str:
 
 def descriptive_hooks(spec: CampaignSpec) -> List[str]:
     """Plain, true hooks for footage with no speech. They describe the clip and promise nothing extra."""
+    themed = sourcing.theme_lines(spec)
+    if themed:
+        return themed[:4]  # lines written for the brief's theme beat a generic label
     subject = subject_from_spec(spec)
     if not subject:
         return ["Watch this", "Best moment", "Don't skip this"]
@@ -245,7 +248,8 @@ def deterministic_plan(
     if duration:
         end = min(end, duration)
     text = window_text(segments, start, end)
-    speech_hook = hook_from_text(text)
+    # A sound edit gets its audio replaced in the app, so words spoken in the footage make a poor hook.
+    speech_hook = "" if archetype == "sound_edit" else hook_from_text(text)
     example = example_caption(spec)
     draw = use_overlays(spec, footage, overlays)
 

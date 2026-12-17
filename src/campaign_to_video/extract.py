@@ -282,6 +282,18 @@ def _plain_tasks(text: str) -> List[str]:
     return _dedupe([m.group(0).strip() for m in _PLAIN_TASK.finditer(text)])[:6]
 
 
+_REAL_FOOTAGE = re.compile(
+    r"\breal footage\b|\bno ai[- ]generated\b|\bnot ai[- ]generated\b|ai[- ]generated (?:video|footage|content|players?|clips?)[^.\n]{0,40}(?:not allowed|banned|rejected|prohibited)"
+    r"|\bno ai (?:video|footage|content|slop)\b|\bai slop\b|\bauthentic footage\b|\bfilmed (?:yourself|by you)\b|\bno (?:fake|synthetic) (?:video|footage)\b",
+    re.I,
+)
+
+
+def _real_footage_required(text: str, ai_policy: Optional[str]) -> bool:
+    """True when the brief wants real footage, so nothing may be AI-generated."""
+    return ai_policy == "banned" or bool(_REAL_FOOTAGE.search(text))
+
+
 def _footage_key(url: str) -> str:
     """Identify a link by path, keeping only the video id so share parameters do not split it."""
     parsed = urlparse(url)
@@ -449,6 +461,8 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         non_english=_is_non_english(brief_text),
         thin_brief=len(text.strip()) < 150,
         brief_restricted=bool(raw.get("restricted")),
+        provided_footage_only=bool(raw.get("provided_only")),
+        real_footage_required=_real_footage_required(text, _ai_policy(text)),
     )
 
 

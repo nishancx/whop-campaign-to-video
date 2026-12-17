@@ -37,6 +37,8 @@ def manual_review(spec: CampaignSpec, watermark_applied: bool = False) -> List[s
     items: List[str] = []
     if spec.official_footage_only:
         items.append("Confirm the source file came from the approved footage folder")
+    if spec.real_footage_required:
+        items.append("Confirm the footage is real, not AI-generated (the brief asks for real footage; the tool cannot tell by looking)")
     if spec.no_ai_voice:
         items.append("Confirm there is no AI voice or narration")
     if spec.tier1_percent:

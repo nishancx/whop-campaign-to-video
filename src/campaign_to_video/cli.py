@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import download, energy, extract, ingest, plan as planner, qa, reach, retention, transcribe
+from . import download, energy, extract, ingest, plan as planner, qa, reach, retention, sourcing, transcribe
 from . import build
 from .build import BuildError, Watermark, build_video, probe
 from .llm import build_client
@@ -64,6 +64,10 @@ def _parser() -> argparse.ArgumentParser:
     au.add_argument("-n", "--count", type=int, default=1, help="how many videos to make, each from a different clip")
     au.add_argument("--footage-dir", type=Path, help="use the clips in this folder instead of downloading")
     au.add_argument("--no-download", action="store_true", help="never download; use clips already in the cache folder")
+    au.add_argument("--find", action="store_true", help="search for more footage even when the brief supplies some")
+    au.add_argument("--no-find", action="store_true", help="never search for footage when the brief supplies none")
+    au.add_argument("--queries", help='search phrases separated by ";", instead of ones made from the brief')
+    au.add_argument("--find-per-query", type=int, default=sourcing.DEFAULT_PER_QUERY, help="results taken per search phrase")
     au.add_argument("--max-mb", type=int, default=download.DEFAULT_MAX_BYTES // (1024 * 1024), help="size cap per download")
     au.add_argument("--link-limit", type=int, default=3, help="most brief links to download")
     au.add_argument("--files-per-folder", type=int, default=download.DEFAULT_FOLDER_FILES, help="most videos taken from one Drive folder")

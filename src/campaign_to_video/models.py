@@ -53,6 +53,8 @@ class CampaignSpec:
     no_ai_voice: bool = False
     english_only: bool = False
     official_footage_only: bool = False
+    real_footage_required: bool = False  # the brief wants real footage: no AI-generated video
+    provided_footage_only: bool = False  # the brief says footage must come from what it provides
     rejection_rules: List[str] = field(default_factory=list)  # human-review items, not machine-checkable
     manual_requirements: List[str] = field(default_factory=list)  # things only a person can do or confirm
     no_black_bars: bool = False  # the brief bans footage with black bars

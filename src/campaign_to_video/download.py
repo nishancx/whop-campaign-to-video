@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import html as html_lib
 import importlib.util
+import ipaddress
 import logging
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import urllib.error
@@ -42,6 +44,12 @@ ALLOWED_HOSTS = (
     "youtube.com",
     "m.youtube.com",
     "youtu.be",
+    "vimeo.com",  # handled by yt-dlp, like YouTube
+    "www.vimeo.com",
+    "player.vimeo.com",
+    "dailymotion.com",
+    "www.dailymotion.com",
+    "dai.ly",
 )
 
 Opener = Callable[[urllib.request.Request], Any]
@@ -92,7 +100,26 @@ def _is_youtube_video(parsed) -> bool:
     return parsed.path == "/watch" and bool(parse_qs(parsed.query).get("v"))
 
 
-def classify(url: str) -> Candidate:
+def is_public_host(host: str) -> bool:
+    """True for an internet host. Refuses localhost, private networks and names that do not resolve."""
+    host = (host or "").strip("[]").lower()
+    if not host or host == "localhost" or host.endswith((".local", ".internal", ".lan", ".localhost")):
+        return False
+    try:
+        addresses = [ipaddress.ip_address(host)]
+    except ValueError:
+        try:
+            addresses = [ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)]
+        except (OSError, ValueError):
+            return False
+    return bool(addresses) and not any(
+        a.is_private or a.is_loopback or a.is_link_local or a.is_reserved or a.is_multicast or a.is_unspecified for a in addresses
+    )
+
+
+def classify(url: str, allow_any_host: bool = False) -> Candidate:
+    """Decide how a link can be downloaded. `allow_any_host` lets a direct video file on any public host through
+    (used for links found by web search); every other kind keeps the short host list."""
     parsed = urlparse(url)
     host = parsed.netloc.lower()
     path = parsed.path
@@ -116,7 +143,14 @@ def classify(url: str) -> Candidate:
         if _ytdlp_command() is not None:
             return Candidate(url, "youtube", True, "downloaded with yt-dlp, up to 1080p")
         return Candidate(url, "youtube", False, "needs yt-dlp; install it or download the video by hand")
-    if Path(path).suffix.lower() in VIDEO_EXTS and host in ALLOWED_HOSTS:
+    if host in ("vimeo.com", "www.vimeo.com", "player.vimeo.com", "dailymotion.com", "www.dailymotion.com", "dai.ly"):
+        video = bool(re.search(r"/(?:video/)?\d{5,}", path)) if "vimeo" in host else (path.startswith("/video/") or host == "dai.ly")
+        if not video:
+            return Candidate(url, "unsupported", False, "a channel or listing page, not one video; pick a video by hand")
+        if _ytdlp_command() is not None:
+            return Candidate(url, "ytdlp", True, "downloaded with yt-dlp, up to 1080p")
+        return Candidate(url, "ytdlp", False, "needs yt-dlp; install it or download the video by hand")
+    if Path(path).suffix.lower() in VIDEO_EXTS and (host in ALLOWED_HOSTS or (allow_any_host and is_public_host(host))):
         return Candidate(url, "direct", True)
     return Candidate(url, "unsupported", False, f"host or link type not supported: {host or url[:40]}")
 
@@ -181,7 +215,7 @@ def _open(req: urllib.request.Request, opener: Optional[Opener]):
 
 def head_size(cand: Candidate, opener: Optional[Opener] = None) -> Optional[int]:
     """Best-effort size in bytes. Returns None when the host does not say."""
-    if not cand.supported or cand.kind in ("youtube", "drive_file", "drive_folder", "dropbox_folder"):
+    if not cand.supported or cand.kind in ("youtube", "ytdlp", "drive_file", "drive_folder", "dropbox_folder"):
         return None
     req = urllib.request.Request(request_url(cand), method="HEAD", headers={"User-Agent": "campaign-to-video/0.1"})
     try:
@@ -390,7 +424,7 @@ def download(
     if not cand.supported:
         raise DownloadError(f"not downloadable: {cand.note or cand.kind}")
     dest_dir.mkdir(parents=True, exist_ok=True)
-    if cand.kind == "youtube":
+    if cand.kind in ("youtube", "ytdlp"):
         files = [_youtube(cand, dest_dir, max_bytes)]
     elif cand.kind == "drive_folder":
         files = _drive_folder(cand, dest_dir, max_bytes, opener, max_files)
