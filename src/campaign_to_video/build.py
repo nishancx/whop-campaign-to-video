@@ -1,0 +1,249 @@
+"""Step 6: cut, reframe to 9:16 and burn the hook and captions with ffmpeg.
+
+This ffmpeg build has no text filters, so Pillow renders each caption state to a
+transparent PNG. A concat list turns those PNGs into one overlay stream.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from PIL import Image, ImageDraw, ImageFont
+
+from .models import Segment
+
+log = logging.getLogger(__name__)
+
+WIDTH, HEIGHT = 1080, 1920
+HOOK_SECONDS = 3.0
+FONT_CANDIDATES = (
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+    "/Library/Fonts/Arial Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+)
+WHITE = (255, 255, 255, 255)
+YELLOW = (255, 221, 0, 255)
+BLACK = (0, 0, 0, 255)
+
+
+class BuildError(Exception):
+    """Raised when ffmpeg or ffprobe fails."""
+
+
+@dataclass
+class Word:
+    start: float
+    end: float
+    text: str
+
+
+@dataclass
+class CaptionEvent:
+    start: float
+    end: float
+    words: List[str]
+    active: int
+
+
+def probe(path: Path) -> Dict[str, float]:
+    """Return width, height and duration of a video file."""
+    cmd = [
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height:format=duration", "-of", "json", str(path),
+    ]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+        data = json.loads(out)
+        stream = data["streams"][0]
+        return {
+            "width": int(stream["width"]),
+            "height": int(stream["height"]),
+            "duration": float(data["format"]["duration"]),
+        }
+    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError, KeyError, IndexError, ValueError) as exc:
+        stderr = getattr(exc, "stderr", "") or ""
+        raise BuildError(f"ffprobe failed for {path}: {exc} {stderr[:200]}") from exc
+
+
+def words_from_segments(segments: List[Segment], start: float, end: float) -> List[Word]:
+    """Word timings inside [start, end], shifted so the clip starts at 0."""
+    words: List[Word] = []
+    for seg in segments:
+        if seg.end <= start or seg.start >= end:
+            continue
+        if seg.words:
+            for w in seg.words:
+                try:
+                    ws, we, wt = float(w["start"]), float(w["end"]), str(w.get("word") or w.get("text")).strip()
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if wt and we > start and ws < end:
+                    words.append(Word(max(ws, start) - start, min(we, end) - start, wt))
+        else:
+            tokens = seg.text.split()
+            if not tokens:
+                continue
+            step = (seg.end - seg.start) / len(tokens)
+            for i, tok in enumerate(tokens):
+                ws, we = seg.start + i * step, seg.start + (i + 1) * step
+                if we > start and ws < end:
+                    words.append(Word(max(ws, start) - start, min(we, end) - start, tok))
+    return words
+
+
+def caption_events(words: List[Word], chunk: int = 3) -> List[CaptionEvent]:
+    """Show up to `chunk` words at once with the spoken word highlighted."""
+    events: List[CaptionEvent] = []
+    for base in range(0, len(words), chunk):
+        group = words[base : base + chunk]
+        for i, w in enumerate(group):
+            end = group[i + 1].start if i + 1 < len(group) else w.end
+            events.append(CaptionEvent(w.start, max(end, w.start + 0.05), [g.text for g in group], i))
+    return events
+
+
+def timeline(
+    duration: float, hook: str, events: List[CaptionEvent], hook_seconds: float = HOOK_SECONDS
+) -> List[Tuple[float, float, bool, Optional[int]]]:
+    """Split the clip into intervals: (start, end, hook shown, caption event index)."""
+    cuts = {0.0, duration}
+    if hook:
+        cuts.add(min(hook_seconds, duration))
+    for e in events:
+        cuts.add(min(max(e.start, 0.0), duration))
+        cuts.add(min(e.end, duration))
+    ordered = sorted(cuts)
+    out = []
+    for a, b in zip(ordered, ordered[1:]):
+        if b - a < 0.01:
+            continue
+        mid = (a + b) / 2
+        idx = next((i for i, e in enumerate(events) if e.start <= mid < e.end), None)
+        out.append((a, b, bool(hook) and mid < hook_seconds, idx))
+    return out
+
+
+def _font(size: int) -> ImageFont.FreeTypeFont:
+    for path in FONT_CANDIDATES:
+        if Path(path).exists():
+            try:
+                return ImageFont.truetype(path, size)
+            except OSError as exc:
+                log.warning("cannot load font %s: %s", path, exc)
+    return ImageFont.load_default(size)
+
+
+def _wrap(draw: ImageDraw.ImageDraw, words: List[str], font, max_width: int) -> List[List[int]]:
+    """Return lines as lists of word indexes."""
+    lines: List[List[int]] = [[]]
+    for i, word in enumerate(words):
+        trial = " ".join(words[j] for j in lines[-1] + [i])
+        if lines[-1] and draw.textlength(trial, font=font) > max_width:
+            lines.append([i])
+        else:
+            lines[-1].append(i)
+    return lines
+
+
+def _draw_text(
+    img: Image.Image, words: List[str], active: Optional[int], size: int, center_y: int
+) -> None:
+    draw = ImageDraw.Draw(img)
+    font = _font(size)
+    lines = _wrap(draw, words, font, WIDTH - 140)
+    line_h = int(size * 1.25)
+    y = center_y - (len(lines) * line_h) // 2
+    space = draw.textlength(" ", font=font)
+    for line in lines:
+        total = sum(draw.textlength(words[i], font=font) for i in line) + space * (len(line) - 1)
+        x = (WIDTH - total) / 2
+        for i in line:
+            color = YELLOW if i == active else WHITE
+            draw.text((x, y), words[i], font=font, fill=color, stroke_width=max(4, size // 14), stroke_fill=BLACK)
+            x += draw.textlength(words[i], font=font) + space
+        y += line_h
+
+
+def render_frame(hook: Optional[str], caption: Optional[CaptionEvent]) -> Image.Image:
+    img = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    if hook:
+        _draw_text(img, hook.split(), None, 84, 320)
+    if caption:
+        _draw_text(img, caption.words, caption.active, 76, 1380)
+    return img
+
+
+def write_overlay(
+    out_dir: Path, duration: float, hook: str, events: List[CaptionEvent]
+) -> Path:
+    """Write PNG frames and an ffconcat list. Returns the list path."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cache: Dict[Tuple[bool, Optional[int]], str] = {}
+    lines = ["ffconcat version 1.0"]
+    last = ""
+    for a, b, show_hook, idx in timeline(duration, hook, events):
+        key = (show_hook, idx)
+        if key not in cache:
+            name = f"ov_{len(cache):04d}.png"
+            render_frame(hook if show_hook else None, events[idx] if idx is not None else None).save(out_dir / name)
+            cache[key] = name
+        last = cache[key]
+        lines += [f"file '{last}'", f"duration {b - a:.3f}"]
+    lines.append(f"file '{last}'")
+    path = out_dir / "overlay.txt"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def ffmpeg_cmd(src: Path, out: Path, start: float, end: float, layout: str = "crop") -> List[str]:
+    """Build the ffmpeg command. Run it with cwd set to the overlay directory."""
+    length = end - start
+    if layout == "blur":
+        base = (
+            f"[0:v]split=2[a][b];[a]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
+            f"crop={WIDTH}:{HEIGHT},boxblur=30:5[bg];[b]scale={WIDTH}:-2[fg];"
+            "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[base]"
+        )
+    else:
+        base = (
+            f"[0:v]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
+            f"crop={WIDTH}:{HEIGHT},setsar=1[base]"
+        )
+    graph = f"{base};[1:v]format=rgba,fps=30[ov];[base][ov]overlay=0:0:eof_action=pass,format=yuv420p[v]"
+    return [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", str(src),
+        "-f", "concat", "-safe", "0", "-i", "overlay.txt",
+        "-filter_complex", graph, "-map", "[v]", "-map", "0:a?",
+        "-t", f"{length:.3f}", "-r", "30",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out),
+    ]
+
+
+def build_video(
+    src: Path,
+    out: Path,
+    start: float,
+    end: float,
+    hook: str,
+    segments: List[Segment],
+    layout: str = "crop",
+) -> None:
+    """Render the final MP4 next to its overlay assets."""
+    out = out.resolve()
+    work = out.parent / "overlay"
+    words = words_from_segments(segments, start, end)
+    overlay = write_overlay(work, end - start, hook, caption_events(words))
+    cmd = ffmpeg_cmd(src.resolve(), out, start, end, layout)
+    try:
+        subprocess.run(cmd, cwd=str(overlay.parent), capture_output=True, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        stderr = getattr(exc, "stderr", "") or ""
+        raise BuildError(f"ffmpeg failed for {src} ({start}-{end}s): {exc} {stderr[:400]}") from exc

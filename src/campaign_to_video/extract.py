@@ -1,0 +1,201 @@
+"""Step 2: turn raw campaign text into a CampaignSpec.
+
+The heuristic pass is free and runs first. An optional LLM pass only fills gaps.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from typing import Any, Dict, List, Optional
+
+from .llm import LLMClient, LLMError, parse_json_object
+from .models import CampaignSpec
+
+log = logging.getLogger(__name__)
+
+DISCLOSURE_TAGS = {"#ad", "#advertisement", "#sponsored", "#paidpartnership"}
+FOOTAGE_HOSTS = ("drive.google.com", "dropbox.com", "youtube.com", "youtu.be", "twitch.tv")
+FORMAT_MAP = (
+    ("long-form", "long_form"),
+    ("long form", "long_form"),
+    ("faceless", "ugc_faceless"),
+    ("with face", "ugc_face"),
+    ("slideshow", "slideshow"),
+    ("clipping", "clipping"),
+    ("reposting", "repost"),
+    ("sound", "sound"),
+    ("logo", "logo"),
+)
+STOPWORDS = {"the", "and", "to", "of", "a", "in", "is", "for", "you", "your", "with", "on", "are"}
+LLM_LIST_KEYS = ("required_text", "required_hashtags", "disclosure", "tags", "banned_words", "hook_rules")
+LLM_VALUE_KEYS = ("min_len", "max_len", "tier1_percent", "engagement_floor", "ai_policy")
+
+
+def _dedupe(items: List[str]) -> List[str]:
+    seen = set()
+    out = []
+    for item in items:
+        key = item.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out
+
+
+def _formats(content_types: List[str]) -> List[str]:
+    out = []
+    for name in content_types:
+        low = name.lower()
+        for needle, label in FORMAT_MAP:
+            if needle in low:
+                out.append(label)
+                break
+        else:
+            if "ugc" in low:
+                out.append("ugc_face")
+    return _dedupe(out)
+
+
+def _is_non_english(text: str) -> bool:
+    words = re.findall(r"[A-Za-z']+", text.lower())
+    if len(words) < 8:
+        return False
+    return sum(1 for w in words if w in STOPWORDS) / len(words) < 0.06
+
+
+def _first_float(patterns: List[str], text: str) -> Optional[float]:
+    for pattern in patterns:
+        match = re.search(pattern, text, re.I)
+        if match:
+            return float(match.group(1))
+    return None
+
+
+def _ai_policy(text: str) -> Optional[str]:
+    if re.search(r"\bai slop\b|fully ai[- ]generated|\bno ai[- ](?:generated|content|video)", text, re.I):
+        return "banned"
+    if re.search(r"generate your own ai videos|original ai videos", text, re.I):
+        return "required"
+    if re.search(r"ai[- ]generated.{0,40}(?:welcome|allowed)|ai (?:content|visuals).{0,25}(?:welcome|allowed)", text, re.I):
+        return "allowed"
+    return None
+
+
+def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
+    brief_text = "\n".join([raw.get("description") or "", raw.get("guidelines") or ""])
+    docs = list((raw.get("docs") or {}).values())
+    text = "\n".join([brief_text] + docs)
+    payout = raw.get("payout") or {}
+
+    hashtags = _dedupe(re.findall(r"#[A-Za-z0-9_]+", text))
+    disclosure = [h for h in hashtags if h.lower() in DISCLOSURE_TAGS or h.lower().endswith("partner")]
+    required = [h for h in hashtags if h not in disclosure]
+    mentions = _dedupe(
+        [m.rstrip(".") for m in re.findall(r"(?<![\w.])@([A-Za-z0-9_.]{2,30})", text)]
+    )
+
+    min_len = max_len = None
+    rng = re.search(r"(\d{1,3})\s*[–\-]\s*(\d{1,3})\s*(?:s\b|sec)", text, re.I)
+    if rng:
+        min_len, max_len = float(rng.group(1)), float(rng.group(2))
+    exact = _first_float([r"exactly\s+(\d{1,3})\s*s\b"], text)
+    if exact:
+        min_len = max_len = exact
+    if min_len is None:
+        min_len = _first_float(
+            [r"(?:minimum|min\.?|at least)[^.\n]{0,25}?(\d{1,3})\s*(?:s\b|sec)"], text
+        )
+    if max_len is None:
+        max_len = _first_float([r"(?:maximum|max\.?)[^.\n]{0,25}?(\d{1,3})\s*(?:s\b|sec)"], text)
+
+    required_text: List[str] = []
+    for line in text.splitlines():
+        if re.search(r"caption", line, re.I) and re.search(r"must (?:say|include|mention)|required caption", line, re.I):
+            required_text += re.findall(r"[“\"]([^”\"]{3,100})[”\"]", line)
+
+    banned: List[str] = []
+    match = re.search(r"banned words[^:\n]*:\s*([^\n]+)", text, re.I)
+    if match:
+        banned = [w.strip(" .") for w in re.split(r",|\bor\b", match.group(1)) if w.strip(" .")]
+
+    hooks = [
+        s.strip()
+        for s in re.split(r"[.\n]", text)
+        if "hook" in s.lower() and 10 < len(s.strip()) < 200
+    ][:4]
+
+    formats = _formats(raw.get("content_types") or [])
+    links: List[str] = []
+    for url in list(raw.get("references") or []) + re.findall(r"https?://[^\s)\]\"']+", text):
+        if any(h in url for h in FOOTAGE_HOSTS):
+            links.append(url.rstrip(".,"))
+
+    only_face = bool(formats) and set(formats) <= {"ugc_face"}
+    needs_face = only_face or bool(re.search(r"shows? (?:their|your) face|face[- ]to[- ]camera", text, re.I))
+
+    return CampaignSpec(
+        campaign_id=raw.get("id", ""),
+        name=raw.get("name", ""),
+        url=raw.get("url", ""),
+        cpm=payout.get("cpm"),
+        min_payout=payout.get("min"),
+        max_payout=payout.get("max"),
+        platforms=_dedupe(payout.get("platforms") or []),
+        allowed_formats=formats,
+        min_len=min_len,
+        max_len=max_len,
+        footage_links=_dedupe(links)[:20],
+        ai_policy=_ai_policy(text),
+        sound_required=bool(re.search(r"official (?:sound|audio)", text, re.I))
+        and not re.search(r"no official audio", text, re.I),
+        required_text=_dedupe(required_text),
+        required_hashtags=required,
+        disclosure=disclosure,
+        tags=mentions,
+        banned_words=banned,
+        language="en",
+        tier1_percent=_first_float(
+            [r"(\d{2})\s*%\+?[^.\n]{0,70}?\b(?:US|UK|T1|Tier\s*1)\b"], text
+        ),
+        engagement_floor=_first_float(
+            [r"(\d+(?:\.\d+)?)\s*%\s*engagement", r"engagement rate[^.\n]{0,20}?(\d+(?:\.\d+)?)\s*%"], text
+        ),
+        hook_rules=hooks,
+        needs_face=needs_face,
+        needs_app_access=bool(
+            re.search(r"screen recording|app (?:footage|recording|demo)|show(?:ing)? the (?:real |actual )?app", text, re.I)
+        ),
+        non_english=_is_non_english(brief_text),
+        thin_brief=len(text.strip()) < 150,
+    )
+
+
+def llm_fill(spec: CampaignSpec, raw: Dict[str, Any], client: LLMClient) -> CampaignSpec:
+    """Ask the LLM only for values the heuristic pass left empty. Never overwrite known values."""
+    text = "\n".join(
+        [raw.get("description") or "", raw.get("guidelines") or ""] + list((raw.get("docs") or {}).values())
+    )[:12000]
+    system = (
+        "You extract facts from a video campaign brief. Reply with one JSON object only. "
+        "Copy facts from the text. Use null or [] when the text does not say. Never guess."
+    )
+    user = (
+        "Keys: required_text (list of exact caption phrases), required_hashtags, disclosure, tags (handles "
+        "without @), banned_words, hook_rules, min_len (seconds), max_len (seconds), tier1_percent, "
+        'engagement_floor (percent), ai_policy ("banned"|"allowed"|"required"|null).\n\nBRIEF:\n' + text
+    )
+    try:
+        data = parse_json_object(client(system, user))
+    except LLMError as exc:
+        log.warning("LLM extraction failed, keeping heuristic result: %s", exc)
+        return spec
+    for key in LLM_LIST_KEYS:
+        value = data.get(key)
+        if not getattr(spec, key) and isinstance(value, list):
+            setattr(spec, key, [str(v) for v in value if v])
+    for key in LLM_VALUE_KEYS:
+        value = data.get(key)
+        if getattr(spec, key) is None and value is not None:
+            setattr(spec, key, value)
+    return spec

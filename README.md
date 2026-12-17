@@ -1,3 +1,40 @@
 # whop-campaign-to-video
 
-Turn Whop campaigns into videos.
+Turn a Content Rewards campaign URL into a rule-checked vertical video file.
+
+See `docs/workflow-spec.md` for the design and `data/` for the campaign research.
+
+## Status
+
+Phase 1: official-footage clips and sound edits. Output is files only.
+
+## Requirements
+
+- **Python** 3.9 or newer
+- **Pillow** 11.3.0 (renders hook and caption frames)
+- **ffmpeg and ffprobe** on the PATH
+
+## Usage
+
+```bash
+PYTHONPATH=src python3 -m campaign_to_video make-video <campaign-url> \
+  --footage clip.mp4 --transcript transcript.json --layout blur
+```
+
+- **Output:** `out/<campaign_id>/` holds `video.mp4`, `caption.txt`, `plan.json`, `spec.json`, `qa.json`.
+- **Login pages:** save the campaign page as HTML and pass `--html page.html`.
+- **Footage:** download it from the brief links yourself, then pass `--footage`.
+- **Transcript:** Whisper-style JSON with `segments` and optional `words`.
+- **LLM mode:** add `--llm` to fill gaps with Qwen and plan with Claude.
+- **Check only:** add `--spec-only` to stop after extraction and routing.
+
+Environment variables for `--llm`:
+
+- `QWEN_BASE_URL`, `QWEN_MODEL`, `QWEN_API_KEY` (OpenAI-compatible endpoint)
+- `ANTHROPIC_API_KEY`, optional `CLAUDE_MODEL`
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```

@@ -1,0 +1,182 @@
+"""Step 5: choose the moment, the hook and the caption."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+from .llm import LLMClient, LLMError, parse_json_object
+from .models import CampaignSpec, Segment, VideoPlan
+
+log = logging.getLogger(__name__)
+
+HOOK_WORDS = {
+    "never", "nobody", "secret", "why", "how", "wait", "stop", "worst", "best", "biggest",
+    "million", "billion", "mistake", "truth", "actually", "free", "first", "only",
+}
+DEFAULT_TARGET = 25.0
+
+
+def load_transcript(path: Path) -> List[Segment]:
+    """Read Whisper-style JSON: {"segments": [{"start", "end", "text", "words": [...]}]}."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot read transcript {path}: {exc}") from exc
+    segments = []
+    for item in data.get("segments", []):
+        try:
+            segments.append(
+                Segment(float(item["start"]), float(item["end"]), str(item["text"]).strip(), item.get("words") or [])
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            log.warning("skipping bad transcript segment %r: %s", item, exc)
+    return segments
+
+
+def _score(text: str, seconds: float) -> float:
+    words = re.findall(r"[\w']+", text.lower())
+    if not words or seconds <= 0:
+        return 0.0
+    hook = sum(1 for w in words if w in HOOK_WORDS)
+    digits = sum(1 for w in words if any(c.isdigit() for c in w))
+    return hook * 3 + digits * 2 + text.count("?") * 2 + text.count("!") + (len(words) / seconds) * 2
+
+
+def pick_window(
+    segments: List[Segment], min_len: Optional[float], max_len: Optional[float], duration: float
+) -> Tuple[float, float]:
+    """Pick the best start and end. Falls back to the file start when there is no transcript."""
+    low = min_len or 15.0
+    high = max_len or 60.0
+    target = min(max(DEFAULT_TARGET, low), high)
+    best: Optional[Tuple[float, float, float]] = None
+    for i, seg in enumerate(segments):
+        start = seg.start
+        end = seg.end
+        texts = [seg.text]
+        for nxt in segments[i + 1 :]:
+            if nxt.end - start > target:
+                break
+            end = nxt.end
+            texts.append(nxt.text)
+        if end - start < low:
+            continue
+        score = _score(" ".join(texts), end - start)
+        if best is None or score > best[0]:
+            best = (score, start, end)
+    if best:
+        return best[1], best[2]
+    return 0.0, round(min(target, duration) if duration else target, 2)
+
+
+def window_text(segments: List[Segment], start: float, end: float) -> str:
+    return " ".join(s.text for s in segments if s.end > start and s.start < end).strip()
+
+
+def hook_from_text(text: str, limit: int = 9) -> str:
+    sentence = re.split(r"(?<=[.!?])\s+", text.strip())[0] if text.strip() else ""
+    words = sentence.split()
+    hook = " ".join(words[:limit]).rstrip(",;:")
+    return hook + ("…" if len(words) > limit else "")
+
+
+def build_caption(spec: CampaignSpec, body: str) -> str:
+    """Body, required phrases, then disclosure and hashtags, then tags."""
+    lines = [body.strip()] if body.strip() else []
+    lines += spec.required_text
+    tags: List[str] = []
+    for tag in spec.disclosure + spec.required_hashtags:
+        if tag.lower() not in (t.lower() for t in tags):
+            tags.append(tag)
+    tags += ["@" + t for t in spec.tags]
+    if tags:
+        lines.append(" ".join(tags))
+    return "\n".join(lines)
+
+
+def deterministic_plan(
+    spec: CampaignSpec, archetype: str, segments: List[Segment], duration: float
+) -> VideoPlan:
+    start, end = pick_window(segments, spec.min_len, spec.max_len, duration)
+    if duration:
+        end = min(end, duration)
+    text = window_text(segments, start, end)
+    hook = hook_from_text(text) or spec.name
+    plan = VideoPlan(
+        archetype=archetype,
+        start=round(start, 2),
+        end=round(end, 2),
+        hook_text=hook,
+        hook_variants=[hook],
+        caption_body=hook,
+        source="deterministic",
+    )
+    if not segments:
+        plan.notes.append("no transcript: used the start of the file and the campaign name as the hook")
+    plan.caption = build_caption(spec, plan.caption_body)
+    return plan
+
+
+def llm_plan(
+    spec: CampaignSpec, archetype: str, segments: List[Segment], duration: float, client: LLMClient
+) -> VideoPlan:
+    """One Claude call. Invalid output falls back to the deterministic plan."""
+    base = deterministic_plan(spec, archetype, segments, duration)
+    transcript = "\n".join(f"[{s.start:.1f}-{s.end:.1f}] {s.text}" for s in segments)[:6000]
+    system = (
+        "You plan one short vertical video. Reply with one JSON object only. "
+        "The first 3 seconds must grab attention. Never promise what the clip does not show."
+    )
+    user = json.dumps(
+        {
+            "campaign": spec.name,
+            "rules": {
+                "min_len": spec.min_len,
+                "max_len": spec.max_len,
+                "hook_rules": spec.hook_rules,
+                "banned_words": spec.banned_words,
+            },
+            "duration": duration,
+            "transcript": transcript,
+            "reply_keys": {
+                "start": "seconds",
+                "end": "seconds",
+                "hook_text": "max 9 words, shown in first 3 seconds",
+                "hook_variants": "3 alternative hooks",
+                "caption_body": "one short line",
+            },
+        }
+    )
+    try:
+        data = parse_json_object(client(system, user))
+        start = float(data["start"])
+        end = float(data["end"])
+        hook = str(data["hook_text"]).strip()
+    except (LLMError, KeyError, TypeError, ValueError) as exc:
+        base.notes.append(f"LLM plan rejected, used deterministic plan: {exc}")
+        log.warning("LLM plan rejected: %s", exc)
+        return base
+    length = end - start
+    bounds_ok = 0 <= start < end and (not duration or end <= duration + 0.5)
+    len_ok = (spec.min_len is None or length >= spec.min_len - 0.5) and (
+        spec.max_len is None or length <= spec.max_len + 0.5
+    )
+    if not (bounds_ok and len_ok and hook):
+        base.notes.append("LLM window or hook out of bounds, used deterministic plan")
+        return base
+    body = str(data.get("caption_body") or hook).strip()
+    plan = VideoPlan(
+        archetype=archetype,
+        start=round(start, 2),
+        end=round(min(end, duration) if duration else end, 2),
+        hook_text=hook,
+        hook_variants=[str(v) for v in (data.get("hook_variants") or [])][:3],
+        caption_body=body,
+        source="claude",
+    )
+    plan.caption = build_caption(spec, body)
+    return plan

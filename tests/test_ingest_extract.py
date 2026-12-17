@@ -1,0 +1,163 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from campaign_to_video import extract, ingest  # noqa: E402
+from campaign_to_video.llm import LLMError, parse_json_object  # noqa: E402
+
+CAMPAIGN_ID = "11111111-2222-3333-4444-555555555555"
+
+DETAIL = {
+    "id": CAMPAIGN_ID,
+    "name": "Example Phone Clipping",
+    "description": "Own text hook in the first 2 seconds. Caption: model name + #Ad #ExploreExample",
+    "configuration": {
+        "content": {
+            "contentTypes": [{"name": "Clipping"}],
+            "contentCategories": [{"name": "Technology"}],
+            "guidelines": (
+                "Caption must say “Example One” or “Example Two”\n"
+                "Caption must include #Ad, #ExploreExample\n"
+                "At least 15 seconds long\nTag @examplebrand\nNever say “Banana”"
+            ),
+        },
+        "referenceMaterial": [
+            {"mediaType": "external", "url": "https://drive.google.com/drive/folders/abc123"},
+            {"mediaType": "external", "url": "https://docs.google.com/document/d/DOC_ID_1/edit"},
+        ],
+        "payoutModel": [{"platform": "tiktok", "rate": 200, "minPayout": 200, "maxPayout": 50000}],
+    },
+}
+
+
+def make_page(detail):
+    queries = [{"queryKey": ["campaigns", "detail", CAMPAIGN_ID], "state": {"data": detail}}]
+    flight = '0:{"state":{"queries":' + json.dumps(queries) + "}}"
+    return "<html><script>self.__next_f.push([1," + json.dumps(flight) + "])</script></html>"
+
+
+class IngestTests(unittest.TestCase):
+    def test_campaign_id_from_url(self):
+        url = f"https://example.com/c/campaigns/{CAMPAIGN_ID}?group=1"
+        self.assertEqual(ingest.campaign_id_from_url(url), CAMPAIGN_ID)
+        with self.assertRaises(ingest.IngestError):
+            ingest.campaign_id_from_url("https://example.com/none")
+
+    def test_find_campaign_and_normalise(self):
+        raw = ingest.normalise_campaign(ingest.find_campaign(make_page(DETAIL)), "u")
+        self.assertEqual(raw["id"], CAMPAIGN_ID)
+        self.assertEqual(raw["payout"]["cpm"], 2.0)
+        self.assertEqual(raw["payout"]["max"], 500.0)
+        self.assertEqual(len(raw["references"]), 2)
+
+    def test_missing_cache_raises(self):
+        with self.assertRaises(ingest.IngestError):
+            ingest.find_campaign("<html>nothing</html>")
+
+    def test_doc_text_url(self):
+        self.assertEqual(
+            ingest.doc_text_url("https://docs.google.com/document/d/ABC-1/edit?tab=t.0"),
+            "https://docs.google.com/document/d/ABC-1/mobilebasic",
+        )
+        self.assertIsNone(ingest.doc_text_url("https://drive.google.com/drive/folders/x"))
+
+    def test_html_to_text_skips_scripts(self):
+        text = ingest.html_to_text("<div>Hello</div><script>var x=1</script><p>World</p>")
+        self.assertIn("Hello", text)
+        self.assertNotIn("var x", text)
+
+    def test_ingest_fetches_docs_and_caches(self):
+        calls = []
+
+        def fake_fetch(url):
+            calls.append(url)
+            return "<p>Doc says hook in the first 2 seconds.</p>"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = ingest.ingest(
+                f"https://example.com/c/campaigns/{CAMPAIGN_ID}",
+                Path(tmp),
+                html=make_page(DETAIL),
+                fetcher=fake_fetch,
+            )
+            self.assertTrue((Path(tmp) / CAMPAIGN_ID / "raw.json").exists())
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0].endswith("/mobilebasic"))
+        self.assertEqual(len(raw["docs"]), 1)
+
+
+class ExtractTests(unittest.TestCase):
+    def setUp(self):
+        self.raw = ingest.normalise_campaign(DETAIL)
+        self.spec = extract.extract_heuristic(self.raw)
+
+    def test_core_fields(self):
+        self.assertEqual(self.spec.cpm, 2.0)
+        self.assertEqual(self.spec.min_len, 15.0)
+        self.assertIn("#Ad", self.spec.disclosure)
+        self.assertIn("#ExploreExample", self.spec.required_hashtags)
+        self.assertIn("examplebrand", self.spec.tags)
+        self.assertEqual(self.spec.allowed_formats, ["clipping"])
+
+    def test_required_text_and_footage(self):
+        self.assertIn("Example One", self.spec.required_text)
+        self.assertTrue(any("drive.google.com" in u for u in self.spec.footage_links))
+
+    def test_hook_rules(self):
+        self.assertTrue(any("first 2 seconds" in h for h in self.spec.hook_rules))
+
+    def test_ai_policy_banned(self):
+        raw = dict(self.raw, guidelines="AI slop or fully AI-generated videos are not allowed")
+        self.assertEqual(extract.extract_heuristic(raw).ai_policy, "banned")
+
+    def test_ranges_and_audience(self):
+        raw = dict(
+            self.raw,
+            guidelines="12–60 seconds. 40%+ viewers from US, UK. At least 1% engagement.",
+        )
+        spec = extract.extract_heuristic(raw)
+        self.assertEqual((spec.min_len, spec.max_len), (12.0, 60.0))
+        self.assertEqual(spec.tier1_percent, 40.0)
+        self.assertEqual(spec.engagement_floor, 1.0)
+
+    def test_non_english_and_thin(self):
+        raw = dict(self.raw, description="Promovirajte novu pjesmu kroz kreativne videe na TikToku danas svima", guidelines="")
+        spec = extract.extract_heuristic(raw)
+        self.assertTrue(spec.non_english)
+        self.assertTrue(spec.thin_brief)
+
+    def test_llm_fill_only_fills_gaps(self):
+        spec = extract.extract_heuristic(self.raw)
+        spec.max_len = None
+
+        def client(system, user):
+            return '{"min_len": 99, "max_len": 45, "banned_words": ["Apple"]}'
+
+        filled = extract.llm_fill(spec, self.raw, client)
+        self.assertEqual(filled.min_len, 15.0)  # kept
+        self.assertEqual(filled.max_len, 45)  # filled
+        self.assertEqual(filled.banned_words, ["Apple"])
+
+    def test_llm_failure_keeps_spec(self):
+        def client(system, user):
+            raise LLMError("boom")
+
+        before = self.spec.to_dict()
+        self.assertEqual(extract.llm_fill(self.spec, self.raw, client).to_dict(), before)
+
+
+class ParseJsonTests(unittest.TestCase):
+    def test_extracts_object_from_prose(self):
+        self.assertEqual(parse_json_object('Sure: {"a": {"b": "}"}} done'), {"a": {"b": "}"}})
+
+    def test_rejects_missing(self):
+        with self.assertRaises(LLMError):
+            parse_json_object("no json")
+
+
+if __name__ == "__main__":
+    unittest.main()

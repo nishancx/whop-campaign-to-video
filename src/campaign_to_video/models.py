@@ -1,0 +1,90 @@
+"""Data models shared by every pipeline step."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field, fields
+from typing import Any, Dict, List, Optional
+
+
+def _from_dict(cls, data: Dict[str, Any]):
+    names = {f.name for f in fields(cls)}
+    return cls(**{k: v for k, v in data.items() if k in names})
+
+
+@dataclass
+class CampaignSpec:
+    """Facts extracted from a campaign. Unknown values stay None or empty."""
+
+    campaign_id: str = ""
+    name: str = ""
+    url: str = ""
+    # money (US dollars)
+    cpm: Optional[float] = None
+    min_payout: Optional[float] = None
+    max_payout: Optional[float] = None
+    # format
+    platforms: List[str] = field(default_factory=list)
+    allowed_formats: List[str] = field(default_factory=list)
+    min_len: Optional[float] = None
+    max_len: Optional[float] = None
+    # source
+    footage_links: List[str] = field(default_factory=list)
+    ai_policy: Optional[str] = None  # "banned" | "allowed" | "required" | None
+    sound_required: bool = False
+    # caption
+    required_text: List[str] = field(default_factory=list)
+    required_hashtags: List[str] = field(default_factory=list)
+    disclosure: List[str] = field(default_factory=list)
+    tags: List[str] = field(default_factory=list)
+    banned_words: List[str] = field(default_factory=list)
+    # audience
+    language: str = "en"
+    tier1_percent: Optional[float] = None
+    engagement_floor: Optional[float] = None
+    # hooks
+    hook_rules: List[str] = field(default_factory=list)
+    # flags
+    needs_face: bool = False
+    needs_app_access: bool = False
+    non_english: bool = False
+    thin_brief: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "CampaignSpec":
+        return _from_dict(cls, data)
+
+
+@dataclass
+class VideoPlan:
+    """Decisions made before any pixel is rendered."""
+
+    archetype: str = ""
+    start: float = 0.0
+    end: float = 0.0
+    hook_text: str = ""
+    hook_variants: List[str] = field(default_factory=list)
+    caption_body: str = ""
+    caption: str = ""
+    layout: str = "crop"  # "crop" | "blur"
+    source: str = "deterministic"  # "deterministic" | "claude"
+    notes: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "VideoPlan":
+        return _from_dict(cls, data)
+
+
+@dataclass
+class Segment:
+    """One transcript segment, optionally with word timings."""
+
+    start: float
+    end: float
+    text: str
+    words: List[Dict[str, Any]] = field(default_factory=list)

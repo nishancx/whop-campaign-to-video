@@ -1,0 +1,128 @@
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from campaign_to_video import plan, qa  # noqa: E402
+from campaign_to_video.models import CampaignSpec, Segment, VideoPlan  # noqa: E402
+from campaign_to_video.route import route  # noqa: E402
+
+
+def spec(**kw):
+    base = dict(
+        campaign_id="c1",
+        name="Example Show",
+        allowed_formats=["clipping"],
+        footage_links=["https://drive.google.com/drive/folders/x"],
+        min_len=15.0,
+        max_len=60.0,
+        required_text=["Watch Example Show"],
+        required_hashtags=["#ExampleShow"],
+        disclosure=["#Ad"],
+        tags=["exampleshow"],
+        banned_words=["Banana"],
+    )
+    base.update(kw)
+    return CampaignSpec(**base)
+
+
+SEGMENTS = [
+    Segment(0, 6, "So we walked in and nobody knew what to expect."),
+    Segment(6, 14, "Then he said the biggest mistake cost 5 million dollars!"),
+    Segment(14, 22, "Why did nobody stop him? Here is how it happened."),
+    Segment(22, 40, "And afterwards everyone just went home quietly."),
+]
+
+
+class RouteTests(unittest.TestCase):
+    def test_official_clip_supported(self):
+        r = route(spec())
+        self.assertEqual(r.archetype, "official_clip")
+        self.assertTrue(r.ok)
+
+    def test_sound_edit_warns(self):
+        r = route(spec(sound_required=True))
+        self.assertEqual(r.archetype, "sound_edit")
+        self.assertTrue(r.warnings)
+
+    def test_blockers(self):
+        self.assertFalse(route(spec(non_english=True)).ok)
+        self.assertFalse(route(spec(thin_brief=True)).ok)
+        self.assertFalse(route(spec(allowed_formats=["slideshow"], footage_links=[])).ok)
+        self.assertEqual(route(spec(ai_policy="required")).archetype, "ai_video")
+        self.assertFalse(route(spec(allowed_formats=["ugc_face"], footage_links=[], needs_face=True)).ok)
+
+
+class PlanTests(unittest.TestCase):
+    def test_pick_window_prefers_hooky_text(self):
+        start, end = plan.pick_window(SEGMENTS, 15, 30, 40)
+        self.assertGreaterEqual(end - start, 15)
+        self.assertLessEqual(end - start, 30)
+        self.assertLessEqual(start, 6)
+
+    def test_pick_window_without_transcript(self):
+        self.assertEqual(plan.pick_window([], 15, 30, 40), (0.0, 25.0))
+        self.assertEqual(plan.pick_window([], None, None, 10), (0.0, 10.0))
+
+    def test_hook_from_text(self):
+        self.assertEqual(plan.hook_from_text("Short one. Second sentence."), "Short one.")
+        self.assertTrue(plan.hook_from_text("a b c d e f g h i j k l").endswith("…"))
+        self.assertEqual(plan.hook_from_text(""), "")
+
+    def test_caption_order_and_dedupe(self):
+        s = spec(required_hashtags=["#Ad", "#ExampleShow"])
+        caption = plan.build_caption(s, "A line")
+        lines = caption.split("\n")
+        self.assertEqual(lines[0], "A line")
+        self.assertEqual(lines[1], "Watch Example Show")
+        self.assertEqual(lines[2], "#Ad #ExampleShow @exampleshow")
+
+    def test_deterministic_plan_passes_qa(self):
+        p = plan.deterministic_plan(spec(), "official_clip", SEGMENTS, 40)
+        info = {"width": 1080, "height": 1920, "duration": p.end - p.start}
+        self.assertTrue(qa.summarise(qa.run_checks(spec(), p, info))["passed"])
+
+    def test_llm_plan_valid_and_fallback(self):
+        good = lambda s, u: '{"start": 6, "end": 28, "hook_text": "He lost 5 million", "hook_variants": ["a","b"], "caption_body": "Wild."}'  # noqa: E731
+        p = plan.llm_plan(spec(), "official_clip", SEGMENTS, 40, good)
+        self.assertEqual(p.source, "claude")
+        self.assertIn("Watch Example Show", p.caption)
+
+        bad_len = lambda s, u: '{"start": 0, "end": 5, "hook_text": "x"}'  # noqa: E731
+        self.assertEqual(plan.llm_plan(spec(), "official_clip", SEGMENTS, 40, bad_len).source, "deterministic")
+        garbage = lambda s, u: "not json"  # noqa: E731
+        self.assertTrue(plan.llm_plan(spec(), "official_clip", SEGMENTS, 40, garbage).notes)
+
+
+class QATests(unittest.TestCase):
+    def good_plan(self):
+        return VideoPlan(
+            hook_text="Big hook",
+            caption="Watch Example Show\n#Ad #ExampleShow @exampleshow",
+        )
+
+    def names_failed(self, p, info, s=None):
+        checks = qa.run_checks(s or spec(), p, info)
+        return {c.name for c in checks if not c.ok}
+
+    def test_all_pass(self):
+        self.assertEqual(self.names_failed(self.good_plan(), {"width": 1080, "height": 1920, "duration": 20}), set())
+
+    def test_failures(self):
+        p = self.good_plan()
+        p.caption = "Banana\n#Other"
+        failed = self.names_failed(p, {"width": 1920, "height": 1080, "duration": 5})
+        self.assertTrue(
+            {"min_length", "aspect_9_16", "required_caption_text", "required_hashtags", "disclosure", "tag_mentions", "banned_words"}
+            <= failed
+        )
+
+    def test_missing_hook(self):
+        p = self.good_plan()
+        p.hook_text = " "
+        self.assertIn("hook_text_in_first_3s", self.names_failed(p, {"width": 1080, "height": 1920, "duration": 20}))
+
+
+if __name__ == "__main__":
+    unittest.main()
