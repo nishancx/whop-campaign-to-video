@@ -28,7 +28,7 @@ def _parser() -> argparse.ArgumentParser:
     mv.add_argument("--transcript", type=Path, help="Whisper-style JSON transcript of the footage")
     mv.add_argument("--transcribe", action="store_true", help="transcribe the footage with local faster-whisper")
     mv.add_argument("--whisper-model", default=transcribe.DEFAULT_MODEL, help="model name; must be cached locally")
-    mv.add_argument("--html", type=Path, help="saved campaign page, for pages that need a login")
+    mv.add_argument("--html", type=Path, help="a campaign page you saved from your browser")
     mv.add_argument("--cache", type=Path, default=Path("cache"))
     mv.add_argument("--out", type=Path, default=Path("out"))
     mv.add_argument("--layout", choices=("auto", "crop", "blur"), default="auto", help="auto picks by picture shape")
@@ -58,8 +58,9 @@ def _parser() -> argparse.ArgumentParser:
     mv.add_argument("--flat-out", action="store_true", help=argparse.SUPPRESS)  # write straight into --out
     mv.add_argument("--spec-only", action="store_true", help="stop after extraction and routing")
 
-    au = sub.add_parser("auto", help="one command: campaign URL in, finished video out")
-    au.add_argument("url")
+    au = sub.add_parser("auto", help="one command: a saved campaign page in, finished video out")
+    au.add_argument("source", help="the page you saved from your browser (or a campaign URL)")
+    au.add_argument("--html", type=Path, help="saved page to use together with a campaign URL")
     au.add_argument("-n", "--count", type=int, default=1, help="how many videos to make, each from a different clip")
     au.add_argument("--footage-dir", type=Path, help="use the clips in this folder instead of downloading")
     au.add_argument("--no-download", action="store_true", help="never download; use clips already in the cache folder")
@@ -69,7 +70,6 @@ def _parser() -> argparse.ArgumentParser:
     au.add_argument("--out", type=Path, default=Path("out"))
     au.add_argument("--refresh", action="store_true", help="ignore the cached campaign data")
     au.add_argument("--partial", action="store_true", help="go on even when the brief's documents are hidden")
-    au.add_argument("--cookie-file", type=Path, help="session cookie file (default ~/.config/campaign-to-video/cookie)")
     au.add_argument("--no-llm", action="store_true", help="skip the LLM even when an API key is set")
     au.add_argument("--llm-provider", choices=("auto", "qwen", "claude"), default=None)
     au.add_argument("--no-transcribe", action="store_true", help="skip speech transcription")
@@ -85,12 +85,9 @@ def _parser() -> argparse.ArgumentParser:
     au.add_argument("--max-hashtags", type=int, default=None)
     au.add_argument("--open", action="store_true", help="show the first video in Finder when done")
 
-    lg = sub.add_parser("login", help="save your Content Rewards session so the tool can read full briefs")
-    lg.add_argument("--cookie-file", type=Path, help="where to save it (default ~/.config/campaign-to-video/cookie)")
-
     fp = sub.add_parser("footage", help="list the footage a brief provides; download it only with --yes")
     fp.add_argument("url")
-    fp.add_argument("--html", type=Path, help="saved campaign page, for pages that need a login")
+    fp.add_argument("--html", type=Path, help="a campaign page you saved from your browser")
     fp.add_argument("--cache", type=Path, default=Path("cache"))
     fp.add_argument("--yes", action="store_true", help="download the supported links (default is a dry run)")
     fp.add_argument("--max-mb", type=int, default=download.DEFAULT_MAX_BYTES // (1024 * 1024), help="size cap per download")
@@ -322,13 +319,13 @@ def make_video(args: argparse.Namespace, preloaded: Optional[Tuple[Dict[str, Any
     return 0 if report["passed"] else 1
 
 
-COMMANDS = {"auto", "login", "make-video", "footage"}
+COMMANDS = {"auto", "make-video", "footage"}
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     argv = list(sys.argv[1:] if argv is None else argv)
-    # `campaign-to-video <url>` is the same as `campaign-to-video auto <url>`
+    # `campaign-to-video page.html` is the same as `campaign-to-video auto page.html`
     if argv and argv[0] not in COMMANDS and not argv[0].startswith("-"):
         argv.insert(0, "auto")
     args = _parser().parse_args(argv)
@@ -340,8 +337,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.command == "auto":
         return auto.run_auto(args)
-    if args.command == "login":
-        return auto.run_login(args)
     return 2
 
 

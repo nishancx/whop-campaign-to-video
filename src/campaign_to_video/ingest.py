@@ -34,60 +34,13 @@ def campaign_id_from_url(url: str) -> str:
     return match.group(0)
 
 
-COOKIE_HOSTS = ("contentrewards.com",)
-
-
-def _host_allowed(url: str, hosts: Tuple[str, ...]) -> bool:
-    host = (urlparse(url).hostname or "").lower()
-    return any(host == h or host.endswith("." + h) for h in hosts)
-
-
-class _CookieSafeRedirects(urllib.request.HTTPRedirectHandler):
-    """Follow redirects, but never carry the session cookie to a host that is not allowed."""
-
-    def __init__(self, hosts: Tuple[str, ...]) -> None:
-        super().__init__()
-        self.hosts = hosts
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102 (urllib hook)
-        new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new is not None and not _host_allowed(newurl, self.hosts):
-            for store in (new.headers, new.unredirected_hdrs):
-                for name in [k for k in store if k.lower() == "cookie"]:
-                    del store[name]
-        return new
-
-
-def fetch(
-    url: str,
-    cookie: Optional[str] = None,
-    timeout: int = 30,
-    cookie_hosts: Tuple[str, ...] = COOKIE_HOSTS,
-) -> str:
-    """Read a page. A session cookie is sent only to the allowed hosts and is never logged."""
-    headers = {"User-Agent": "campaign-to-video/0.1"}
-    if cookie:
-        if _host_allowed(url, cookie_hosts):
-            headers["Cookie"] = cookie
-        else:
-            log.warning("not sending the session cookie to %s", urlparse(url).hostname)
-    req = urllib.request.Request(url, headers=headers)
-    opener = urllib.request.build_opener(_CookieSafeRedirects(cookie_hosts))
+def fetch(url: str, timeout: int = 30) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": "campaign-to-video/0.1"})
     try:
-        with opener.open(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read().decode("utf-8", "replace")
     except (urllib.error.URLError, TimeoutError) as exc:
         raise IngestError(f"cannot fetch {url}: {exc}") from exc
-
-
-def is_logged_in(html: str) -> Optional[bool]:
-    """True when the page was served to a logged-in user. None when the page has no such signal."""
-    for queries in _query_arrays(flight_text(html)):
-        for query in queries:
-            if query.get("queryKey") == ["user", "me"]:
-                data = (query.get("state") or {}).get("data")
-                return isinstance(data, dict) and bool(data)
-    return None
 
 
 def flight_text(html: str) -> str:
@@ -300,7 +253,7 @@ def doc_text_url(url: str) -> Optional[str]:
     return f"https://docs.google.com/document/d/{match.group(1)}/mobilebasic"
 
 
-def _cached_raw(path: Path, ttl_hours: float, authenticated: bool) -> Optional[Dict[str, Any]]:
+def _cached_raw(path: Path, ttl_hours: float) -> Optional[Dict[str, Any]]:
     """A recent cached campaign, if it is still good enough for this session."""
     if ttl_hours <= 0 or not path.is_file():
         return None
@@ -312,8 +265,6 @@ def _cached_raw(path: Path, ttl_hours: float, authenticated: bool) -> Optional[D
         return None
     if age_hours > ttl_hours:
         return None
-    if cached.get("restricted") and authenticated:
-        return None  # the cache holds the logged-out view and we can now see more
     return cached
 
 
@@ -322,26 +273,24 @@ def ingest(
     cache_dir: Path,
     html: Optional[str] = None,
     fetcher: Optional[Fetcher] = None,
-    cookie: Optional[str] = None,
     ttl_hours: float = 0.0,
 ) -> Dict[str, Any]:
     """Read the campaign page, then every supported linked document. Cache the result.
 
-    `cookie` is the user's own session, sent to contentrewards.com only. With `ttl_hours` above zero,
-    a cached copy younger than that is reused when `html` is not given.
+    With `html` (a page the user saved) nothing is fetched. Otherwise the page is fetched, and with
+    `ttl_hours` above zero a cached copy younger than that is reused.
     """
     fetcher = fetcher or fetch  # looked up now, so a replaced module-level fetch is honoured
     campaign_id = campaign_id_from_url(url)
     cache_file = cache_dir / campaign_id / "raw.json"
     if html is None:
-        cached = _cached_raw(cache_file, ttl_hours, bool(cookie))
+        cached = _cached_raw(cache_file, ttl_hours)
         if cached is not None:
             log.info("using cached campaign data (%s)", cache_file)
             return cached
-    page = html if html is not None else (fetcher(url, cookie) if cookie else fetcher(url))
+    page = html if html is not None else fetcher(url)
     raw = normalise_campaign(find_campaign(page), url)
     raw["id"] = raw["id"] or campaign_id
-    raw["authenticated"] = is_logged_in(page) is True
     raw["fetched_at"] = time.time()
     for ref in raw["references"]:
         text_url = doc_text_url(ref)

@@ -1,14 +1,11 @@
 import contextlib
-import http.server
 import io
 import json
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -16,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from campaign_to_video import auth, auto, cli, download, ingest, pick  # noqa: E402
+from campaign_to_video import auto, cli, download, ingest, pick  # noqa: E402
 from campaign_to_video.models import CampaignSpec  # noqa: E402
 
 HAS_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
@@ -51,27 +48,11 @@ def make_page(logged_in=False, hidden=0, guidelines="Caption must include #Show.
     return "<script>self.__next_f.push([1," + json.dumps(flight) + "])</script>"
 
 
-@contextlib.contextmanager
-def serve(handler_class):
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_class)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield server.server_address[1]
-    finally:
-        server.shutdown()
-        server.server_close()
-
 
 class PageShapeTests(unittest.TestCase):
     def test_finds_detail_in_the_second_array(self):
         data = ingest.find_campaign(make_page())
         self.assertEqual(data["name"], "Example Show")
-
-    def test_login_signal(self):
-        self.assertTrue(ingest.is_logged_in(make_page(logged_in=True)))
-        self.assertFalse(ingest.is_logged_in(make_page(logged_in=False)))
-        self.assertIsNone(ingest.is_logged_in("<html>nothing</html>"))
 
     def test_hidden_references_from_the_declared_count(self):
         raw = ingest.normalise_campaign(ingest.find_campaign(make_page(hidden=2)))
@@ -99,96 +80,6 @@ class PageShapeTests(unittest.TestCase):
         self.assertNotIn("brief_complete", {c.name for c in qa.run_checks(spec, VideoPlan(hook_text="H"), {"width": 1080, "height": 1920, "duration": 20})})
 
 
-class CookieFetchTests(unittest.TestCase):
-    def test_cookie_is_sent_to_an_allowed_host(self):
-        seen = []
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                seen.append(self.headers.get("Cookie"))
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(b"hello")
-
-            def log_message(self, *a):
-                pass
-
-        with serve(Handler) as port:
-            self.assertEqual(ingest.fetch(f"http://127.0.0.1:{port}/", cookie="a=b; c=d", cookie_hosts=("127.0.0.1",)), "hello")
-        self.assertEqual(seen, ["a=b; c=d"])
-
-    def test_cookie_is_not_sent_to_other_hosts_and_the_secret_is_not_logged(self):
-        seen = []
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                seen.append(self.headers.get("Cookie"))
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(b"ok")
-
-            def log_message(self, *a):
-                pass
-
-        with serve(Handler) as port, self.assertLogs("campaign_to_video.ingest", level="WARNING") as logs:
-            ingest.fetch(f"http://localhost:{port}/", cookie="secret=topsecret", cookie_hosts=("contentrewards.com",))
-        self.assertEqual(seen, [None])
-        self.assertFalse(any("topsecret" in line for line in logs.output))
-
-    def test_redirect_to_another_host_drops_the_cookie(self):
-        seen_other = []
-
-        class Other(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                seen_other.append(self.headers.get("Cookie"))
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(b"landed")
-
-            def log_message(self, *a):
-                pass
-
-        with serve(Other) as other_port:
-            class First(http.server.BaseHTTPRequestHandler):
-                def do_GET(self):
-                    self.send_response(302)
-                    self.send_header("Location", f"http://localhost:{other_port}/")  # a different host name
-                    self.end_headers()
-
-                def log_message(self, *a):
-                    pass
-
-            with serve(First) as first_port:
-                body = ingest.fetch(f"http://127.0.0.1:{first_port}/", cookie="sid=abc", cookie_hosts=("127.0.0.1",))
-        self.assertEqual(body, "landed")
-        self.assertEqual(seen_other, [None])
-
-    def test_redirect_inside_the_allowed_host_keeps_the_cookie(self):
-        seen = []
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                seen.append((self.path, self.headers.get("Cookie")))
-                if self.path == "/start":
-                    self.send_response(302)
-                    self.send_header("Location", "/final")
-                    self.end_headers()
-                else:
-                    self.send_response(200)
-                    self.end_headers()
-                    self.wfile.write(b"done")
-
-            def log_message(self, *a):
-                pass
-
-        with serve(Handler) as port:
-            ingest.fetch(f"http://127.0.0.1:{port}/start", cookie="sid=abc", cookie_hosts=("127.0.0.1",))
-        self.assertEqual(seen, [("/start", "sid=abc"), ("/final", "sid=abc")])
-
-    def test_fetch_errors_do_not_leak_the_cookie(self):
-        with self.assertRaises(ingest.IngestError) as ctx:
-            ingest.fetch("http://127.0.0.1:1/", cookie="sid=topsecret", cookie_hosts=("127.0.0.1",))
-        self.assertNotIn("topsecret", str(ctx.exception))
 
 
 class IngestCacheTests(unittest.TestCase):
@@ -229,14 +120,6 @@ class IngestCacheTests(unittest.TestCase):
         ingest.ingest(URL, self.cache, fetcher=self.fetcher(page), ttl_hours=6)
         self.assertEqual(len(self.calls), 2)
 
-    def test_logged_out_cache_is_not_reused_once_a_session_exists(self):
-        ingest.ingest(URL, self.cache, fetcher=self.fetcher(make_page(hidden=2)), ttl_hours=6)
-        full = ingest.ingest(URL, self.cache, fetcher=self.fetcher(make_page(logged_in=True)), ttl_hours=6, cookie="sid=1")
-        self.assertEqual(len(self.calls), 2)
-        self.assertEqual(self.calls[1][1], "sid=1")
-        self.assertFalse(full["restricted"])
-        self.assertTrue(full["authenticated"])
-
     def test_corrupt_cache_is_ignored(self):
         (self.cache / CID).mkdir(parents=True)
         (self.cache / CID / "raw.json").write_text("{broken")
@@ -244,64 +127,8 @@ class IngestCacheTests(unittest.TestCase):
             ingest.ingest(URL, self.cache, fetcher=self.fetcher(make_page()), ttl_hours=6)
         self.assertEqual(len(self.calls), 1)
 
-    def test_documents_never_get_the_cookie(self):
-        refs = [{"mediaType": "external", "url": "https://docs.google.com/document/d/DOC1/edit"}]
-        seen = []
-
-        def fetch(url, cookie=None):
-            seen.append((url, cookie))
-            return make_page(refs=refs, logged_in=True) if "contentrewards" in url else "<p>doc text</p>"
-
-        ingest.ingest(URL, self.cache, fetcher=fetch, cookie="sid=1")
-        doc_calls = [c for c in seen if "docs.google.com" in c[0]]
-        self.assertEqual(len(doc_calls), 1)
-        self.assertIsNone(doc_calls[0][1])
 
 
-class AuthTests(unittest.TestCase):
-    def test_clean_cookie(self):
-        self.assertEqual(auth.clean_cookie("Cookie: a=b; c=d\n"), "a=b; c=d")
-        self.assertEqual(auth.clean_cookie("  a=b;\n  c=d  "), "a=b;c=d")
-        for bad in ("", "   ", "nothing here", "Cookie:"):
-            with self.assertRaises(auth.AuthError):
-                auth.clean_cookie(bad)
-
-    def test_environment_beats_the_file(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "cookie"
-            path.write_text("file=1\n")
-            path.chmod(0o600)
-            self.assertEqual(auth.load_cookie(path, {auth.ENV_VAR: "env=2"}), "env=2")
-            self.assertEqual(auth.load_cookie(path, {}), "file=1")
-            self.assertIsNone(auth.load_cookie(Path(tmp) / "missing", {}))
-
-    def test_save_is_private(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "conf" / "cookie"
-            auth.save_cookie("Cookie: sid=abc", path)
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
-            self.assertEqual(path.read_text().strip(), "sid=abc")
-            auth.save_cookie("sid=new", path)  # overwrite keeps the permissions
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-
-    def test_loose_permissions_warn(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "cookie"
-            path.write_text("sid=abc\n")
-            path.chmod(0o644)
-            with self.assertLogs("campaign_to_video.auth", level="WARNING") as logs:
-                auth.load_cookie(path, {})
-            self.assertTrue(any("chmod 600" in line for line in logs.output))
-            self.assertFalse(any("sid=abc" in line for line in logs.output))
-
-    def test_bad_file_gives_a_clear_error(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "cookie"
-            path.write_text("garbage")
-            path.chmod(0o600)
-            with self.assertRaises(auth.AuthError):
-                auth.load_cookie(path, {})
 
 
 def make_clip(path, seconds, size="270x480", audio=True):
@@ -382,7 +209,6 @@ class AutoFlowTests(unittest.TestCase):
         make_clip(self.footage / "a.mp4", 12)
         make_clip(self.footage / "b.mp4", 14)
         make_clip(self.footage / "c.mp4", 16)
-        self.cookie_file = self.root / "no-cookie"
         self.fetched = []
         self.patches = [
             mock.patch.object(transcribe_module(), "model_cached", return_value=False),
@@ -396,26 +222,36 @@ class AutoFlowTests(unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
-    def run_auto(self, page, *extra, url=URL, footage=True, env=None):
-        def fetch(u, cookie=None):
-            self.fetched.append((u, cookie))
+    def page_file(self, page):
+        path = self.root / "page.html"
+        path.write_text(page, encoding="utf-8")
+        return path
+
+    def run_auto(self, page, *extra, source="file", footage=True):
+        """Run the command. `source` is "file" (a saved page) or "url" (fetched, here from a fake)."""
+
+        def fetch(u, *a, **k):
+            self.fetched.append(u)
             return page
 
-        argv = [url, "--cache", str(self.root / "cache"), "--out", str(self.root / "out"),
-                "--cookie-file", str(self.cookie_file), "--no-llm", "--retention", "off", "--layout", "crop", *extra]
+        page_path = self.page_file(page)
+        first = str(page_path) if source == "file" else URL
+        argv = [first, "--cache", str(self.root / "cache"), "--out", str(self.root / "out"),
+                "--no-llm", "--retention", "off", "--layout", "crop", *extra]
         if footage:
             argv += ["--footage-dir", str(self.footage)]
         out = io.StringIO()
-        with mock.patch.object(ingest, "fetch", fetch), mock.patch.dict(os.environ, env or {}), contextlib.redirect_stdout(out):
+        with mock.patch.object(ingest, "fetch", fetch), contextlib.redirect_stdout(out):
             code = cli.main(argv)
         return code, out.getvalue()
 
     def ready(self):
         return sorted(p.name for p in (self.root / "out" / "ready").glob("*")) if (self.root / "out" / "ready").exists() else []
 
-    def test_one_command_makes_a_video_with_caption_and_checklist(self):
+    def test_a_saved_page_is_all_it_needs(self):
         code, output = self.run_auto(make_page())
         self.assertEqual(code, auto.EXIT_OK, output)
+        self.assertEqual(self.fetched, [])  # nothing was fetched: the page file was the source
         names = self.ready()
         self.assertEqual(len(names), 3)
         base = names[0].split(".")[0]
@@ -424,16 +260,29 @@ class AutoFlowTests(unittest.TestCase):
         self.assertIn("#Show", (self.root / "out" / "ready" / f"{base}.txt").read_text())
         self.assertIn("CONFIRM BY HAND", (self.root / "out" / "ready" / f"{base}.checklist.txt").read_text())
 
-    def test_url_alone_is_the_auto_command(self):
-        code, _ = self.run_auto(make_page())
-        self.assertEqual(code, auto.EXIT_OK)
-        self.assertEqual(self.fetched[0][0], URL)
+    def test_the_campaign_is_named_from_the_page(self):
+        self.run_auto(make_page())
+        self.assertTrue(any(CID[:8] in n for n in self.ready()))
 
-    def test_restricted_brief_stops_with_login_help_before_any_work(self):
-        code, output = self.run_auto(make_page(hidden=2))
-        self.assertEqual(code, auto.EXIT_NEEDS_LOGIN)
-        self.assertIn("login", output)
-        self.assertIn("Cookie", output)
+    def test_page_and_url_can_be_given_together(self):
+        page_path = self.page_file(make_page())
+        out = io.StringIO()
+        argv = [URL, "--html", str(page_path), "--cache", str(self.root / "cache"), "--out", str(self.root / "out"),
+                "--no-llm", "--retention", "off", "--layout", "crop", "--footage-dir", str(self.footage)]
+        with mock.patch.object(ingest, "fetch", side_effect=AssertionError("must not fetch")), contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(argv), auto.EXIT_OK)
+
+    def test_a_url_alone_is_fetched_without_any_login(self):
+        code, _ = self.run_auto(make_page(), source="url")
+        self.assertEqual(code, auto.EXIT_OK)
+        self.assertEqual(self.fetched, [URL])
+
+    def test_the_logged_out_view_stops_and_says_how_to_save_the_page(self):
+        code, output = self.run_auto(make_page(hidden=2), source="url")
+        self.assertEqual(code, auto.EXIT_NEEDS_SOURCE)
+        self.assertIn("pbpaste > page.html", output)
+        self.assertIn("./campaign-to-video page.html", output)
+        self.assertNotIn("login", output.lower().replace("logged-out", "").replace("logged in", ""))
         self.assertEqual(self.ready(), [])
 
     def test_partial_goes_on_and_marks_the_video_unchecked(self):
@@ -443,16 +292,16 @@ class AutoFlowTests(unittest.TestCase):
         checklist = next(p for p in (self.root / "out" / "ready").glob("*.checklist.txt"))
         self.assertIn("brief_complete", checklist.read_text())
 
-    def test_saved_session_is_used_and_unlocks_the_full_brief(self):
-        auth.save_cookie("sid=abc", self.cookie_file)
-        code, _ = self.run_auto(make_page(logged_in=True))
-        self.assertEqual(code, auto.EXIT_OK)
-        self.assertEqual(self.fetched[0], (URL, "sid=abc"))
+    def test_missing_page_file_is_a_clear_error(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertLogs("campaign_to_video", level="ERROR") as logs:
+            code = cli.main([str(self.root / "nope.html"), "--cache", str(self.root / "cache"), "--out", str(self.root / "out")])
+        self.assertEqual(code, auto.EXIT_INGEST)
+        self.assertTrue(any("cannot read the saved page" in line for line in logs.output))
 
-    def test_environment_cookie_is_used(self):
-        code, _ = self.run_auto(make_page(logged_in=True), env={auth.ENV_VAR: "sid=fromenv"})
-        self.assertEqual(code, auto.EXIT_OK)
-        self.assertEqual(self.fetched[0][1], "sid=fromenv")
+    def test_a_file_that_is_not_a_campaign_page_is_refused(self):
+        code, _ = self.run_auto("<html>just some page</html>")
+        self.assertEqual(code, auto.EXIT_INGEST)
 
     def test_thin_brief_is_blocked_with_a_reason(self):
         thin = make_page(guidelines="", extra={"description": "Clip it."})
@@ -504,11 +353,8 @@ class AutoFlowTests(unittest.TestCase):
             make_clip(Path(dest) / f"got{len(calls)}.mp4", 12)
             return []
 
-        empty = self.root / "dl"
         with mock.patch.object(download, "download", fake_download), mock.patch.object(download, "plan_downloads", lambda links, opener=None: [download.classify(u) for u in links]):
-            self.footage = empty
             code, output = self.run_auto(make_page(refs=refs), "--link-limit", "2", "--max-mb", "50", footage=False)
-        # footage goes to the cache folder when --footage-dir is not given
         self.assertEqual(len(calls), 2)
         self.assertTrue(all(k == "dropbox_file" and m == 50 * 1024 * 1024 for k, m in calls))
         self.assertEqual(code, auto.EXIT_OK, output)
@@ -526,43 +372,8 @@ def transcribe_module():
     return transcribe
 
 
-class LoginTests(unittest.TestCase):
-    def run_login(self, page, typed="Cookie: sid=abc"):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "cookie"
-            args = cli._parser().parse_args(["login", "--cookie-file", str(path)])
-            out = io.StringIO()
-            with mock.patch.object(ingest, "fetch", lambda u, cookie=None: page), mock.patch("sys.stdin", io.StringIO(typed + "\n")), contextlib.redirect_stdout(out):
-                code = auto.run_login(args)
-            saved = path.read_text().strip() if path.exists() else None
-            mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
-        return code, out.getvalue(), saved, mode
-
-    def test_good_cookie_is_checked_then_saved_privately(self):
-        code, output, saved, mode = self.run_login(make_page(logged_in=True))
-        self.assertEqual((code, saved, mode), (0, "sid=abc", 0o600))
-        self.assertIn("Logged in", output)
-        self.assertNotIn("sid=abc", output)
-
-    def test_cookie_the_site_rejects_is_not_saved(self):
-        code, output, saved, _ = self.run_login(make_page(logged_in=False))
-        self.assertEqual(code, auth_exit())
-        self.assertIsNone(saved)
-        self.assertIn("not saved", output)
-
-    def test_unusable_text_is_refused(self):
-        code, _, saved, _ = self.run_login(make_page(logged_in=True), typed="just words")
-        self.assertEqual(code, auth_exit())
-        self.assertIsNone(saved)
-
-    def test_page_without_a_signal_still_saves_with_a_note(self):
-        code, output, saved, _ = self.run_login("<html>no data</html>")
-        self.assertEqual((code, saved), (0, "sid=abc"))
-        self.assertIn("no login signal", output)
 
 
-def auth_exit():
-    return auto.EXIT_INGEST
 
 
 class WrapperTests(unittest.TestCase):
@@ -573,7 +384,7 @@ class WrapperTests(unittest.TestCase):
             result = subprocess.run([str(script), "--help"], capture_output=True, text=True, cwd=tmp)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("auto", result.stdout)
-        self.assertIn("login", result.stdout)
+        self.assertNotIn("login", result.stdout)
 
 
 if __name__ == "__main__":

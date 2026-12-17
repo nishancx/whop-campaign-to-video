@@ -6,7 +6,6 @@ pick clips, build each video, check it against the rules, and put the results in
 
 from __future__ import annotations
 
-import getpass
 import json
 import logging
 import re
@@ -16,9 +15,9 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from . import auth, cli, download, extract, ingest, pick, transcribe
+from . import cli, download, extract, ingest, pick, transcribe
 from .llm import build_client
 from .models import CampaignSpec
 from .route import route
@@ -30,21 +29,20 @@ EXIT_QA_FAILED = 1
 EXIT_INGEST = 2
 EXIT_BLOCKED = 3
 EXIT_NO_FOOTAGE = 4
-EXIT_NEEDS_LOGIN = 5
+EXIT_NEEDS_SOURCE = 5
 EXIT_NOTHING_MADE = 6
 
-LOGIN_HELP = """\
-The site hides this campaign's reference documents and most of its rules from visitors who are not
-logged in. The tool needs them to follow the brief, so it stopped.
+SOURCE_HELP = """\
+That is the logged-out view of the campaign. The site hides the brief's reference documents and most
+of its rules from it, and the tool needs them to follow the brief, so it stopped.
 
-Fix it once:
-  1. Open https://contentrewards.com in your browser and log in.
-  2. Open the developer tools (Cmd+Option+I), go to the Network tab and reload the page.
-  3. Click the first request (the page itself), find "Cookie" under Request Headers, and copy its value.
-  4. Run:  ./campaign-to-video login   and paste it. The input is hidden.
+Save the page source while you are logged in:
+  1. Open the campaign on contentrewards.com while logged in.
+  2. Open the browser console and run:  copy(await (await fetch(location.href)).text())
+  3. In a terminal, save it:  pbpaste > page.html
+  4. Run:  ./campaign-to-video page.html
 
-The cookie stays on this computer in a file only you can read. It is sent only to contentrewards.com.
-To try without it anyway, add --partial. The video is then marked as not fully checked."""
+To go on without it anyway, add --partial. The video is then marked as not fully checked."""
 
 
 @dataclass
@@ -152,24 +150,42 @@ def _print_no_footage(spec: CampaignSpec, folder: Path) -> None:
         print(f"The brief has no footage links. Put your own clips in:\n  {folder}\nthen run the same command again.")
 
 
+def resolve_source(args: Any) -> Tuple[str, Optional[str]]:
+    """The campaign URL and, when the user gave a saved page, its HTML.
+
+    `source` is a saved page file (the URL is read from the page) or a campaign URL.
+    """
+    text = str(args.source)
+    page_file = args.html or (Path(text).expanduser() if not text.startswith(("http://", "https://")) else None)
+    html: Optional[str] = None
+    if page_file is not None:
+        try:
+            html = Path(page_file).expanduser().read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ingest.IngestError(f"cannot read the saved page {page_file}: {exc}") from exc
+    if text.startswith(("http://", "https://")):
+        return text, html
+    if html is None:
+        raise ingest.IngestError(f"{text} is not a campaign URL or a saved page file")
+    campaign_id = ingest.find_campaign(html).get("id", "")
+    if not campaign_id:
+        raise ingest.IngestError("the saved page has no campaign id; is it a campaign page?")
+    return f"https://contentrewards.com/c/campaigns/{campaign_id}", html
+
+
 def run_auto(args: Any) -> int:
     started = time.time()
     total = 5
-    try:
-        cookie = auth.load_cookie(args.cookie_file)
-    except auth.AuthError as exc:
-        log.error("%s", exc)
-        return EXIT_INGEST
-
     _step(1, total, "Reading the campaign")
     try:
-        raw = ingest.ingest(args.url, args.cache, cookie=cookie, ttl_hours=0.0 if args.refresh else 6.0)
+        url, html = resolve_source(args)
+        raw = ingest.ingest(url, args.cache, html=html, ttl_hours=0.0 if args.refresh else 6.0)
     except ingest.IngestError as exc:
         log.error("%s", exc)
         return EXIT_INGEST
     if raw.get("restricted") and not args.partial:
-        print(LOGIN_HELP)
-        return EXIT_NEEDS_LOGIN
+        print(SOURCE_HELP)
+        return EXIT_NEEDS_SOURCE
     if raw.get("restricted"):
         log.warning("running without the hidden reference documents and rules; the result will be marked unchecked")
     spec = extract.extract_heuristic(raw)
@@ -226,7 +242,7 @@ def run_auto(args: Any) -> int:
     for index, clip in enumerate(chosen, 1):
         print(f"      clip {index}/{len(chosen)}: {clip.path.name} ({clip.duration:.0f}s)", flush=True)
         work = args.out / "work" / spec.campaign_id / f"{index}-{slugify(clip.path.stem, 30)}"
-        build_args = ["make-video", args.url, "--footage", str(clip.path), "--cache", str(args.cache), "--out", str(work), "--flat-out"]
+        build_args = ["make-video", url, "--footage", str(clip.path), "--cache", str(args.cache), "--out", str(work), "--flat-out"]
         if speech:
             build_args += ["--transcribe", "--whisper-model", args.whisper_model]
         if llm is not None:
@@ -257,30 +273,3 @@ def run_auto(args: Any) -> int:
     if args.open and sys.platform == "darwin":
         subprocess.run(["open", "-R", str(made[0].video)], check=False)
     return EXIT_OK if all(item.qa_passed for item in made) else EXIT_QA_FAILED
-
-
-def run_login(args: Any) -> int:
-    """Save the user's session cookie, after checking that the site accepts it."""
-    if sys.stdin.isatty():
-        value = getpass.getpass("Paste the Cookie value (nothing will show as you type): ")
-    else:
-        value = sys.stdin.readline()
-    try:
-        cleaned = auth.clean_cookie(value)
-    except auth.AuthError as exc:
-        log.error("%s", exc)
-        return EXIT_INGEST
-    try:
-        status = ingest.is_logged_in(ingest.fetch("https://contentrewards.com/c/discover", cookie=cleaned))
-    except ingest.IngestError as exc:
-        log.error("could not check the cookie: %s", exc)
-        return EXIT_INGEST
-    if status is False:
-        print("The site still sees you as logged out. The cookie is wrong or has expired, so it was not saved.")
-        return EXIT_INGEST
-    path = auth.save_cookie(cleaned, args.cookie_file)
-    if status is True:
-        print(f"Logged in. Saved to {path} (readable only by you).")
-    else:
-        print(f"Saved to {path} (readable only by you), but the site gave no login signal to confirm it.")
-    return EXIT_OK
