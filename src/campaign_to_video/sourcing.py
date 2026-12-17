@@ -493,13 +493,27 @@ def studios_search(
         return [item for rows in pool.map(one, handles) for item in rows]
 
 
-PROVIDER_QUERY_LIMIT = {"studios": STUDIO_QUERIES}  # channel search is the slowest, so it uses the first phrases only
-PROVIDERS = {"youtube": youtube_search, "studios": studios_search, "web": web_search}
+def tudum_search(query: str, per_query: int = DEFAULT_PER_QUERY, search_page: Optional[Callable[[str], str]] = None) -> List[Found]:
+    """Netflix Tudum video pages found through web search (no key). They are recorded from the page when chosen."""
+    page = (search_page or _ddg_lite)(f"site:netflix.com/tudum/videos {query}")
+    found: List[Found] = []
+    for position, (title, url, snippet) in enumerate(parse_ddg_lite(page)):
+        if not download.is_page_video(url):
+            continue
+        slug = urlparse(url).path.rstrip("/").split("/")[-1]
+        found.append(Found("tudum", slug, url, re.sub(r"\s*[|\-–]\s*Netflix.*$", "", title).strip(), "Netflix Tudum", 0, 0, 0, 0, query, [], position, snippet, "", [], True))
+    return found[:per_query]
+
+
+PROVIDER_QUERY_LIMIT = {"studios": STUDIO_QUERIES, "tudum": 2}  # channel search is the slowest, so it uses the first phrases only
+PROVIDERS = {"youtube": youtube_search, "studios": studios_search, "tudum": tudum_search, "web": web_search}
 
 
 def available_providers() -> List[str]:
-    """Providers that can run now. Web search needs no tool; YouTube search needs yt-dlp."""
-    return (["youtube", "studios"] if download._ytdlp_command() else []) + ["web"]
+    """Providers that can run now. Web search needs no tool; YouTube search needs yt-dlp; Tudum needs Chrome."""
+    from . import capture
+
+    return (["youtube", "studios"] if download._ytdlp_command() else []) + (["tudum"] if capture.find_chrome() else []) + ["web"]
 
 
 def search_all(queries: List[str], providers: Optional[List[str]] = None, per_query: int = DEFAULT_PER_QUERY) -> List[Found]:

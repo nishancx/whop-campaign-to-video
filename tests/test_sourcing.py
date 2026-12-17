@@ -311,9 +311,9 @@ class WebSearchTests(unittest.TestCase):
         self.assertIn("202", str(ctx.exception))
 
     def test_available_providers(self):
-        with mock.patch.object(download, "_ytdlp_command", return_value=["y"]):
+        with mock.patch.object(download, "_ytdlp_command", return_value=["y"]), mock.patch("campaign_to_video.capture.find_chrome", return_value=None):
             self.assertEqual(sourcing.available_providers(), ["youtube", "studios", "web"])
-        with mock.patch.object(download, "_ytdlp_command", return_value=None):
+        with mock.patch.object(download, "_ytdlp_command", return_value=None), mock.patch("campaign_to_video.capture.find_chrome", return_value=None):
             self.assertEqual(sourcing.available_providers(), ["web"])  # web search needs no tool
 
     def test_search_position_gives_a_small_bonus(self):
@@ -485,7 +485,7 @@ class StudioSearchTests(unittest.TestCase):
         self.assertEqual(calls, ["a", "b"])
 
     def test_available_providers_include_studios_with_yt_dlp(self):
-        with mock.patch.object(download, "_ytdlp_command", return_value=["y"]):
+        with mock.patch.object(download, "_ytdlp_command", return_value=["y"]), mock.patch("campaign_to_video.capture.find_chrome", return_value=None):
             self.assertEqual(sourcing.available_providers(), ["youtube", "studios", "web"])
 
 

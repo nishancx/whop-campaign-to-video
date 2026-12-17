@@ -117,6 +117,15 @@ def is_public_host(host: str) -> bool:
     )
 
 
+# Pages whose own player streams the video with no file link. Only these are recorded.
+PAGE_VIDEO = (("www.netflix.com", "/tudum/videos/"), ("netflix.com", "/tudum/videos/"))
+
+
+def is_page_video(url: str) -> bool:
+    parsed = urlparse(url)
+    return any(parsed.netloc.lower() == host and parsed.path.startswith(prefix) and len(parsed.path) > len(prefix) for host, prefix in PAGE_VIDEO)
+
+
 def classify(url: str, allow_any_host: bool = False) -> Candidate:
     """Decide how a link can be downloaded. `allow_any_host` lets a direct video file on any public host through
     (used for links found by web search); every other kind keeps the short host list."""
@@ -150,6 +159,12 @@ def classify(url: str, allow_any_host: bool = False) -> Candidate:
         if _ytdlp_command() is not None:
             return Candidate(url, "ytdlp", True, "downloaded with yt-dlp, up to 1080p")
         return Candidate(url, "ytdlp", False, "needs yt-dlp; install it or download the video by hand")
+    if is_page_video(url):
+        from . import capture
+
+        if capture.find_chrome():
+            return Candidate(url, "page", True, "recorded from the page in a headless Chrome while it plays (real time)")
+        return Candidate(url, "page", False, "needs Chrome to record this page's video; install it or save the video by hand")
     if Path(path).suffix.lower() in VIDEO_EXTS and (host in ALLOWED_HOSTS or (allow_any_host and is_public_host(host))):
         return Candidate(url, "direct", True)
     return Candidate(url, "unsupported", False, f"host or link type not supported: {host or url[:40]}")
@@ -426,6 +441,13 @@ def download(
     dest_dir.mkdir(parents=True, exist_ok=True)
     if cand.kind in ("youtube", "ytdlp"):
         files = [_youtube(cand, dest_dir, max_bytes)]
+    elif cand.kind == "page":
+        from . import capture
+
+        try:
+            files = capture.capture_page(cand.url, dest_dir, max_bytes=max_bytes, name=_slug_of(cand.url))
+        except capture.CaptureError as exc:
+            raise DownloadError(f"could not record {cand.url[:70]}: {exc}") from exc
     elif cand.kind == "drive_folder":
         files = _drive_folder(cand, dest_dir, max_bytes, opener, max_files)
     else:
@@ -440,6 +462,10 @@ def download(
             raise DownloadError(f"what was downloaded is not a video: {', '.join(rejected[:3])}")
         raise DownloadError(f"no readable video came from {cand.url[:80]}")
     return videos
+
+
+def _slug_of(url: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", urlparse(url).path.strip("/").split("/")[-1].lower()).strip("-")[:60] or "page-video"
 
 
 def plan_downloads(links: List[str], opener: Optional[Opener] = None) -> List[Candidate]:
