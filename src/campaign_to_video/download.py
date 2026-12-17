@@ -346,7 +346,7 @@ def _youtube(cand: Candidate, dest_dir: Path, max_bytes: int) -> Path:
     template = str(dest_dir / "%(id)s.%(ext)s")
     cmd = base + [
         "--no-playlist", "--playlist-items", "1", "--max-downloads", "1",
-        "--max-filesize", str(max_bytes), "--socket-timeout", "30", "--retries", "3", "--no-warnings",
+        "--max-filesize", str(max_bytes), "--socket-timeout", "30", "--retries", "3", "--no-warnings", "--geo-bypass-country", "US",
         "-f", "bv*[height<=1080]+ba/b[height<=1080]/b", "--merge-output-format", "mp4",
         "--print", "after_move:filepath", "-o", template, cand.url,
     ]

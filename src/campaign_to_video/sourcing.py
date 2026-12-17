@@ -35,6 +35,8 @@ MIN_HEIGHT = 720  # the briefs reject blurry or stretched footage
 MIN_SECONDS = 10.0
 MAX_SECONDS = 1800.0  # a half-hour video is too big to be worth it
 IDEAL_SECONDS = 90.0
+MONTAGE_IDEAL_SECONDS = 420.0  # a story montage is cut from a long compilation of one show or character
+MONTAGE_MIN_SECONDS = 90.0
 DEFAULT_PER_QUERY = 8
 DEFAULT_MAX_BYTES = 300 * 1024 * 1024  # smaller than a brief's own footage: this is a search, not a library
 
@@ -66,6 +68,23 @@ BAD_WORDS = (
 # Promotional cuts are not scenes. They count against a result unless the search asked for them.
 PROMO_WORDS = ("trailer", "teaser", "official promo", "behind the scenes", "interview", "press conference", "featurette", "sneak peek")
 
+# Footage for these audiences is English-language and American. Other languages and regional channels rank low.
+FOREIGN = re.compile(
+    r"\b(?:hindi|india|indian|bollywood|tamil|telugu|malayalam|kannada|bengali|bangla|punjabi|urdu|pakistani|nepali|sinhala|korean|kdrama|k-drama|"
+    r"japanese|chinese|cantonese|mandarin|thai|vietnamese|indonesian|turkish|arabic|persian|russian|spanish|espa[nñ]ol|latino|portugu[eê]s|brazil|"
+    r"german|deutsch|french|fran[cç]ais|italian|italiano|dubbed|sub indo|eng ?sub|english subtitles?)\b",
+    re.I,
+)
+
+
+def foreign(text: str) -> bool:
+    """True when the text names another language or region, or is mostly not Latin script."""
+    if FOREIGN.search(text or ""):
+        return True
+    letters = [ch for ch in (text or "") if ch.isalpha()]
+    return bool(letters) and sum(1 for ch in letters if ord(ch) > 0x24F) / len(letters) > 0.3
+
+
 # Themes: a pattern on the brief, the scenes to look for, and short on-screen lines that fit it.
 THEMES: List[Dict[str, Any]] = [
     {
@@ -78,6 +97,14 @@ THEMES: List[Dict[str, Any]] = [
             "tv show emotional goodbye scene",
             "he realizes she is gone movie scene",
             "sad crying scene cinematic",
+        ],
+        "montage": [
+            "stranger things max mayfield emotional scenes",
+            "tv show characters emotional goodbye scenes compilation",
+            "saddest tv show scenes compilation",
+            "avengers endgame tony stark emotional scenes",
+            "supernatural dean castiel emotional scenes",
+            "emotional movie scenes losing someone compilation",
         ],
         "lines": [
             "I still have your voicemail.",
@@ -140,6 +167,7 @@ class Found:
     ai_markers: List[str] = field(default_factory=list)
     official: bool = False  # found in an official studio or streamer channel
     score: float = 0.0
+    language: str = ""  # the video's language code, when the site says it
 
 
 # ---------------------------------------------------------------- queries
@@ -156,6 +184,14 @@ def theme_lines(spec: CampaignSpec) -> List[str]:
     for theme in matching_themes(spec):
         lines += theme["lines"]
     return lines
+
+
+def montage_queries(spec: CampaignSpec, limit: int = 6) -> List[str]:
+    """Search phrases for a long compilation of one English-language show or character."""
+    queries: List[str] = []
+    for theme in matching_themes(spec):
+        queries += theme.get("montage", [])
+    return queries[:limit] or make_queries(spec, limit)
 
 
 def make_queries(spec: CampaignSpec, limit: int = 6) -> List[str]:
@@ -218,7 +254,7 @@ def _words(text: str) -> List[str]:
     return [w for w in re.findall(r"[a-z0-9']+", text.lower()) if len(w) > 2]
 
 
-def score(c: Found, used: Optional[set] = None, min_seconds: float = MIN_SECONDS) -> float:
+def score(c: Found, used: Optional[set] = None, min_seconds: float = MIN_SECONDS, montage: bool = False) -> float:
     """Higher is better. Excluded results score minus infinity."""
     if used and c.id in used:
         return -math.inf
@@ -229,7 +265,8 @@ def score(c: Found, used: Optional[set] = None, min_seconds: float = MIN_SECONDS
         return -math.inf
     s = 0.0
     if d:
-        s += 2.0 - abs(math.log(d / IDEAL_SECONDS)) * 0.5  # clips around 90 s are the sweet spot
+        ideal = MONTAGE_IDEAL_SECONDS if montage else IDEAL_SECONDS
+        s += 2.0 - abs(math.log(d / ideal)) * 0.5  # clips near the ideal length are the sweet spot
     title = c.title.lower()
     qwords = set(_words(c.query))
     if qwords:
@@ -245,18 +282,20 @@ def score(c: Found, used: Optional[set] = None, min_seconds: float = MIN_SECONDS
         s -= 4.0
     if c.height >= 1080 or c.width >= 1080:
         s += 1.0
-    s -= 2.0 * sum(1 for bad in BAD_WORDS if bad in title)
+    s -= 2.0 * sum(1 for bad in BAD_WORDS if bad in title and not (montage and bad == "compilation"))
+    if foreign(c.title + " " + c.channel + " " + " ".join(c.tags)) or (c.language and not c.language.lower().startswith("en")):
+        s -= 8.0  # English and American content only
     if qwords and not (qwords & set(_words(c.title + " " + c.snippet))):
         s -= 3.0  # nothing in common with the search
     s -= 4.0 * sum(1 for w in PROMO_WORDS if w in title and w not in c.query.lower())
     return s
 
 
-def rank(results: List[Found], used: Optional[set] = None, min_seconds: float = MIN_SECONDS) -> List[Found]:
+def rank(results: List[Found], used: Optional[set] = None, min_seconds: float = MIN_SECONDS, montage: bool = False) -> List[Found]:
     """Drop repeats and excluded results, score the rest, best first."""
     best: Dict[str, Found] = {}
     for item in results:
-        item.score = score(item, used, min_seconds)
+        item.score = score(item, used, min_seconds, montage)
         if item.score == -math.inf:
             continue
         key = f"{item.provider}:{item.id}"
@@ -297,7 +336,7 @@ def youtube_search(query: str, per_query: int = DEFAULT_PER_QUERY, runner: Optio
     base = download._ytdlp_command()
     if not base:
         raise SourcingError("yt-dlp is not installed; YouTube search is unavailable")
-    cmd = base + [f"ytsearch{per_query}:{query}", "--flat-playlist", "--dump-json", "--no-warnings", "--socket-timeout", "30"]
+    cmd = base + [f"ytsearch{per_query}:{query}", "--flat-playlist", "--dump-json", "--no-warnings", "--socket-timeout", "30", "--geo-bypass-country", "US"]
     out = (runner or _run)(cmd)
     found: List[Found] = []
     for line in out.splitlines():
@@ -393,7 +432,7 @@ def parse_ddg_lite(page: str) -> List[Tuple[str, str, str]]:
 
 
 def _ddg_lite(query: str) -> str:
-    data = urllib.parse.urlencode({"q": query}).encode()
+    data = urllib.parse.urlencode({"q": query, "kl": "us-en"}).encode()
     req = urllib.request.Request("https://lite.duckduckgo.com/lite/", data=data, headers={"User-Agent": _BROWSER_UA, "Accept-Language": "en-US,en;q=0.9"})
     try:
         with urllib.request.urlopen(req, timeout=25) as resp:
@@ -475,7 +514,7 @@ def studios_search(
     def one(handle: str) -> List[Found]:
         cmd = base + [
             f"https://www.youtube.com/@{handle}/search?query={urllib.parse.quote_plus(query)}",
-            "--flat-playlist", "--playlist-end", "3", "--dump-json", "--no-warnings", "--socket-timeout", "20",
+            "--flat-playlist", "--playlist-end", "3", "--dump-json", "--no-warnings", "--socket-timeout", "20", "--geo-bypass-country", "US",
         ]
         try:
             out = (runner or _run)(cmd)
@@ -558,8 +597,13 @@ def find_footage(
     downloader: Optional[Callable[[Found, Path, int], List[Path]]] = None,
     inspector: Optional[Callable[[Found], Found]] = None,
     blocked_wait: float = 45.0,
+    montage: bool = False,
 ) -> List[Dict[str, Any]]:
     """Search, rank and download up to `count` clips into `folder`. Returns a record for each file saved."""
+    if montage and not providers and download._ytdlp_command():
+        providers = ["youtube"]  # a montage is cut from one long video, so short-scene providers do not help
+    if not queries and montage:
+        queries = montage_queries(spec)
     if not queries:
         if llm is not None:
             try:
@@ -570,7 +614,7 @@ def find_footage(
         queries = queries or make_queries(spec)
     log.info("looking for footage: %s", "; ".join(queries))
     pool = (searcher or search_all)(queries, providers, per_query)
-    ranked = rank(pool, used, max(spec.min_len or 0.0, MIN_SECONDS))
+    ranked = rank(pool, used, MONTAGE_MIN_SECONDS if montage else max(spec.min_len or 0.0, MIN_SECONDS), montage)
     if not ranked:
         raise SourcingError("the search found no usable footage; give a search with --queries or supply clips")
     folder.mkdir(parents=True, exist_ok=True)
@@ -584,6 +628,9 @@ def find_footage(
             item = (inspector or inspect)(item)
             if item.ai_markers:
                 log.warning("skipping %s: it says it is AI-generated (%s)", item.title[:50] or item.id, ", ".join(item.ai_markers))
+                continue
+            if item.language and not item.language.lower().startswith("en"):
+                log.warning("skipping %s: its language is %s, and only English footage is used", item.title[:50] or item.id, item.language)
                 continue
             if item.height and item.height < MIN_HEIGHT:
                 log.warning("skipping %s: only %dp, the briefs reject blurry footage", item.title[:50] or item.id, item.height)
@@ -617,7 +664,7 @@ def inspect(item: Found, runner: Optional[Runner] = None) -> Found:
     cand = download.classify(item.url, allow_any_host=(item.provider == "web"))
     if not base or cand.kind not in ("youtube", "ytdlp"):
         return item
-    cmd = base + ["--skip-download", "--dump-json", "--no-warnings", "--socket-timeout", "20", item.url]
+    cmd = base + ["--skip-download", "--dump-json", "--no-warnings", "--socket-timeout", "20", "--geo-bypass-country", "US", item.url]
     try:
         data = json.loads((runner or _run)(cmd).strip().splitlines()[-1])
     except (SourcingError, json.JSONDecodeError, IndexError) as exc:
@@ -631,6 +678,7 @@ def inspect(item: Found, runner: Optional[Runner] = None) -> Found:
     item.views = int(data.get("view_count") or item.views)
     item.channel = str(data.get("channel") or data.get("uploader") or item.channel)
     item.ai_markers = ai_markers(" ".join([item.title, item.description, " ".join(item.tags)]))
+    item.language = str(data.get("language") or "")
     return item
 
 

@@ -27,6 +27,7 @@ def _parser() -> argparse.ArgumentParser:
     mv.add_argument("--footage", type=Path, help="local source video (download it from the brief links first)")
     mv.add_argument("--transcript", type=Path, help="Whisper-style JSON transcript of the footage")
     mv.add_argument("--transcribe", action="store_true", help="transcribe the footage with local faster-whisper")
+    mv.add_argument("--lyrics", action="store_true", help="the --transcript holds the song's lyrics: show them as captions and use the first line as the hook")
     mv.add_argument("--whisper-model", default=transcribe.DEFAULT_MODEL, help="model name; must be cached locally")
     mv.add_argument("--html", type=Path, help="a campaign page you saved from your browser")
     mv.add_argument("--cache", type=Path, default=Path("cache"))
@@ -69,6 +70,11 @@ def _parser() -> argparse.ArgumentParser:
     au.add_argument("--queries", help='search phrases separated by ";", instead of ones made from the brief')
     au.add_argument("--find-per-query", type=int, default=sourcing.DEFAULT_PER_QUERY, help="results taken per search phrase")
     au.add_argument("--max-mb", type=int, default=download.DEFAULT_MAX_BYTES // (1024 * 1024), help="size cap per download")
+    au.add_argument("--montage", choices=("auto", "on", "off"), default="auto",
+                    help="story montage for sound edits: several shots in order from one long video, with the song's lyrics. auto uses it for sound edits with no footage in the brief")
+    au.add_argument("--shots", type=int, default=8, help="how many shots in a story montage")
+    au.add_argument("--song-seconds", type=float, default=27.0, help="length of the montage")
+    au.add_argument("--lyrics-file", type=Path, help="your own lyrics, one line each (optionally '0:04 line'); replaces listening to the song")
     au.add_argument("--link-limit", type=int, default=3, help="most brief links to download")
     au.add_argument("--files-per-folder", type=int, default=download.DEFAULT_FOLDER_FILES, help="most videos taken from one Drive folder")
     au.add_argument("--cache", type=Path, default=Path("cache"))
@@ -287,6 +293,11 @@ def make_video(args: argparse.Namespace, preloaded: Optional[Tuple[Dict[str, Any
             log.warning("no LLM answer was usable; using the rule-based plan")
     # Sound edits get their audio replaced in the app, so speech gaps mean nothing there: zooms only.
     cut_segments = [] if result.archetype == "sound_edit" else segments
+    if getattr(args, "lyrics", False) and segments:
+        # The footage was cut to the song: keep all of it, and let the first lyric line be the hook.
+        video_plan.start, video_plan.end = 0.0, round(info["duration"], 2)
+        video_plan.hook_text = planner.hook_from_text(segments[0].text) or segments[0].text
+        video_plan.notes.append("captions and hook are the song's lyrics")
     retention_plan = retention.plan_retention(
         spec, cut_segments, video_plan.start, video_plan.end, args.retention, planner.has_burned_text(spec, args.footage)
     )
@@ -302,8 +313,8 @@ def make_video(args: argparse.Namespace, preloaded: Optional[Tuple[Dict[str, Any
     video_path = out_dir / "video.mp4"
     try:
         decided = build_video(
-            args.footage, video_path, video_plan.start, video_plan.end, video_plan.hook_text,
-            cut_segments, args.layout, video_plan.overlays, watermark, retention_plan,  # a sound edit gets new audio, so no speech subtitles
+            args.footage, video_path, video_plan.start, video_plan.end, "" if getattr(args, "lyrics", False) else video_plan.hook_text,
+            segments if getattr(args, "lyrics", False) else cut_segments, args.layout, video_plan.overlays, watermark, retention_plan,  # a sound edit gets new audio, so no speech subtitles
         )
         video_plan.retention = decided["retention"]
         video_plan.watermark = decided["watermark"]

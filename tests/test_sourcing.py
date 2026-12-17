@@ -769,7 +769,7 @@ class EndToEndTests(unittest.TestCase):
 
             with mock.patch.object(sourcing, "find_footage", fake_find), mock.patch.object(auto.transcribe, "model_cached", return_value=False), \
                     mock.patch.object(cli, "build_video", spy), contextlib.redirect_stdout(out):
-                code = cli.main([str(page), "--cache", str(root / "cache"), "--out", str(root / "out"), "--no-llm", "--layout", "crop", "--retention", "off"])
+                code = cli.main([str(page), "--cache", str(root / "cache"), "--out", str(root / "out"), "--no-llm", "--layout", "crop", "--retention", "off", "--montage", "off"])
             self.assertEqual(code, auto.EXIT_OK, out.getvalue())
             self.assertEqual(subtitles_given, [[]])  # a sound edit gets new audio, so no speech subtitles
             ready = root / "out" / "ready"

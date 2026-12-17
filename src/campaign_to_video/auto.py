@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import cli, download, extract, ingest, pick, reach, sourcing, transcribe
+from . import cli, download, extract, ingest, lyrics, montage, pick, reach, sourcing, transcribe
 from .llm import build_client
 from .models import CampaignSpec
 from .route import route
@@ -91,7 +91,7 @@ def _posting_window(work: Path) -> str:
     return ""
 
 
-def _write_checklist(path: Path, spec: CampaignSpec, report: Dict[str, Any], window: str, source: Optional[Dict[str, Any]] = None) -> None:
+def _write_checklist(path: Path, spec: CampaignSpec, report: Dict[str, Any], window: str, source: Optional[Dict[str, Any]] = None, notes: Optional[List[str]] = None) -> None:
     lines = [f"{spec.name}", ""]
     if source:
         lines += [
@@ -100,6 +100,8 @@ def _write_checklist(path: Path, spec: CampaignSpec, report: Dict[str, Any], win
             f"  - {source.get('channel') or 'unknown channel'} on {source.get('provider')}: {source.get('url')}",
             "",
         ]
+    if notes:
+        lines += ["HOW THIS VIDEO WAS MADE:"] + [f"  - {n}" for n in notes] + [""]
     failed = [c for c in report.get("checks", []) if not c.get("ok")]
     if failed:
         lines.append("FAILED CHECKS (fix before posting):")
@@ -112,14 +114,14 @@ def _write_checklist(path: Path, spec: CampaignSpec, report: Dict[str, Any], win
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _deliver(work: Path, ready: Path, base: str, spec: CampaignSpec, source: Optional[Dict[str, Any]] = None) -> Made:
+def _deliver(work: Path, ready: Path, base: str, spec: CampaignSpec, source: Optional[Dict[str, Any]] = None, notes: Optional[List[str]] = None) -> Made:
     ready.mkdir(parents=True, exist_ok=True)
     video, caption, checklist = ready / f"{base}.mp4", ready / f"{base}.txt", ready / f"{base}.checklist.txt"
     shutil.copy2(work / "video.mp4", video)
     shutil.copy2(work / "caption.txt", caption)
     report = json.loads((work / "qa.json").read_text(encoding="utf-8"))
     window = _posting_window(work)
-    _write_checklist(checklist, spec, report, window, source)
+    _write_checklist(checklist, spec, report, window, source, notes)
     from .build import probe
 
     return Made(
@@ -170,6 +172,119 @@ def _get_footage(args: Any, spec: CampaignSpec, folder: Path, llm: Any = None) -
         _search_footage(args, spec, folder, llm)
         clips = pick.scan_clips(folder)
     return clips
+
+
+def montage_wanted(args: Any, spec: CampaignSpec, archetype: str) -> bool:
+    """A sound edit that tells a story: several shots in order, with the song's lyrics."""
+    mode = getattr(args, "montage", "auto")
+    if mode == "off":
+        return False
+    if spec.provided_footage_only or spec.official_footage_only:
+        return False
+    if mode == "on":
+        return True
+    return archetype == "sound_edit" and not spec.footage_links and not args.footage_dir and not args.no_find
+
+
+def _montage_sources(args: Any, spec: CampaignSpec, folder: Path, llm: Any) -> List[pick.Clip]:
+    """Long videos to cut a montage from: ones already in the folder, else found by search."""
+    def long_clips() -> List[pick.Clip]:
+        return [c for c in pick.scan_clips(folder) if c.duration >= sourcing.MONTAGE_MIN_SECONDS]
+
+    clips = long_clips()
+    if not clips and not args.no_find:
+        known = set()
+        try:
+            known = {str(r.get("id")) for r in json.loads((folder / "sources.json").read_text(encoding="utf-8"))}
+        except (OSError, json.JSONDecodeError):
+            pass
+        queries = [q.strip() for q in args.queries.split(";") if q.strip()] if args.queries else None
+        print("      searching for a long English-language compilation to cut the story from", flush=True)
+        try:
+            sourcing.find_footage(
+                spec, folder, max(args.count, 1), llm=llm, queries=queries, used=known, montage=True,
+                max_bytes=min(args.max_mb, sourcing.DEFAULT_MAX_BYTES // (1024 * 1024)) * 1024 * 1024, per_query=args.find_per_query,
+            )
+        except sourcing.SourcingError as exc:
+            log.warning("%s", exc)
+        clips = long_clips()
+    clips.sort(key=lambda c: abs(c.duration - sourcing.MONTAGE_IDEAL_SECONDS))
+    return clips
+
+
+def run_montage(args: Any, spec: CampaignSpec, raw: Dict[str, Any], url: str, llm: Any, folder: Path, started: float) -> int:
+    total = 5
+    _step(3, total, "Getting the song's lyrics and a long video to cut the story from")
+    lyric: Optional[lyrics.Lyrics] = None
+    try:
+        lyric = lyrics.get_lyrics(spec, args.cache, args.whisper_model, args.song_seconds, args.lyrics_file)
+        print(f"      lyrics for {lyric.title!r}: {len(lyric.segments)} lines from {lyric.source}", flush=True)
+    except lyrics.LyricsError as exc:
+        log.warning("no lyric captions: %s", exc)
+    length = lyric.length if lyric else args.song_seconds
+    length = max(length, (spec.min_len or 0.0) + 1.0)
+    clips = _montage_sources(args, spec, folder, llm)
+    used = pick.load_used(args.cache, spec.campaign_id)
+    fresh = [c for c in clips if c.key not in used] or clips
+    chosen = fresh[: max(args.count, 1)]
+    if not chosen:
+        print("\nNo long video was found to cut a story from. Put a compilation in this folder, or pass --queries:")
+        print(f"  {folder}")
+        return EXIT_NO_FOOTAGE
+    print(f"      {len(clips)} long video(s) found, using {len(chosen)}", flush=True)
+
+    _step(4, total, "Cutting the story and building the video")
+    made: List[Made] = []
+    ready = args.out / "ready"
+    base_name = f"{slugify(spec.name)}-{spec.campaign_id[:8]}"
+    parser = cli._parser()
+    for index, clip in enumerate(chosen, 1):
+        print(f"      {clip.path.name} ({clip.duration:.0f}s): {args.shots} shots in time order", flush=True)
+        work = args.out / "work" / spec.campaign_id / f"{index}-{slugify(clip.path.stem, 30)}"
+        work.mkdir(parents=True, exist_ok=True)
+        try:
+            story, picks = montage.make_story_clip(clip.path, work / "story.mp4", length, args.shots)
+        except montage.MontageError as exc:
+            log.warning("no montage from %s: %s", clip.path.name, exc)
+            continue
+        build_args = ["make-video", url, "--footage", str(story), "--cache", str(args.cache), "--out", str(work), "--flat-out"]
+        if lyric:
+            (work / "lyrics.json").write_text(lyric.to_json(), encoding="utf-8")
+            build_args += ["--transcript", str(work / "lyrics.json"), "--lyrics"]
+        if llm is not None:
+            build_args += ["--llm"]
+            if args.llm_provider:
+                build_args += ["--llm-provider", args.llm_provider]
+        build_args += _passthrough(args)
+        code = cli.make_video(parser.parse_args(build_args), preloaded=(raw, spec))
+        used.add(clip.key)
+        if not (work / "video.mp4").is_file():
+            log.warning("no video came from %s (exit code %s)", clip.path.name, code)
+            continue
+        notes = [f"a story of {len(picks)} shots in time order, cut from the compilation named below"]
+        notes += lyric.notes if lyric else ["no lyric captions were made; add them by hand if the brief wants lyrics"]
+        notes.append("the file is silent on purpose: add the official sound in the posting app")
+        made.append(_deliver(work, ready, f"{base_name}-{index}", spec, sourcing.source_for(clip.path.parent, clip.path.name), notes))
+    pick.save_used(args.cache, spec.campaign_id, used)
+    return _finish(args, made, started)
+
+
+def _finish(args: Any, made: List[Made], started: float) -> int:
+    _step(5, 5, "Done")
+    if not made:
+        print("\nNo video was made. Run again with the messages above in mind.")
+        return EXIT_NOTHING_MADE
+    for item in made:
+        status = "QA passed" if item.qa_passed else "QA FAILED: " + ", ".join(item.failed)
+        print(f"\n  video     {item.video}  ({item.seconds:.0f}s, {status})")
+        print(f"  caption   {item.caption}")
+        print(f"  checklist {item.checklist}")
+        if item.window:
+            print(f"  post at   {item.window}")
+    print(f"\nTook {time.time() - started:.0f}s. Read the checklist files before you post.")
+    if args.open and sys.platform == "darwin":
+        subprocess.run(["open", "-R", str(made[0].video)], check=False)
+    return EXIT_OK if all(item.qa_passed for item in made) else EXIT_QA_FAILED
 
 
 def _print_no_footage(spec: CampaignSpec, folder: Path) -> None:
@@ -247,6 +362,8 @@ def run_auto(args: Any) -> int:
         return EXIT_BLOCKED
 
     folder = args.footage_dir or (args.cache / "footage" / spec.campaign_id)
+    if montage_wanted(args, spec, result.archetype):
+        return run_montage(args, spec, raw, url, llm, folder, started)
     _step(3, total, "Getting footage")
     clips = _get_footage(args, spec, folder, llm)
     if not clips:
@@ -291,18 +408,4 @@ def run_auto(args: Any) -> int:
         made.append(_deliver(work, ready, f"{base_name}-{index}", spec, sourcing.source_for(clip.path.parent, clip.path.name)))
     pick.save_used(args.cache, spec.campaign_id, used)
 
-    _step(5, total, "Done")
-    if not made:
-        print("\nNo video was made. Run again with the messages above in mind.")
-        return EXIT_NOTHING_MADE
-    for item in made:
-        status = "QA passed" if item.qa_passed else "QA FAILED: " + ", ".join(item.failed)
-        print(f"\n  video     {item.video}  ({item.seconds:.0f}s, {status})")
-        print(f"  caption   {item.caption}")
-        print(f"  checklist {item.checklist}")
-        if item.window:
-            print(f"  post at   {item.window}")
-    print(f"\nTook {time.time() - started:.0f}s. Read the checklist files before you post.")
-    if args.open and sys.platform == "darwin":
-        subprocess.run(["open", "-R", str(made[0].video)], check=False)
-    return EXIT_OK if all(item.qa_passed for item in made) else EXIT_QA_FAILED
+    return _finish(args, made, started)

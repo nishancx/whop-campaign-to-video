@@ -52,7 +52,7 @@ def file_key(path: Path, model: str) -> str:
     return digest.hexdigest()[:16]
 
 
-def faster_whisper_runner(path: Path, model: str, language: Optional[str]) -> Tuple[List[Dict[str, Any]], str]:
+def faster_whisper_runner(path: Path, model: str, language: Optional[str], vad: bool = True) -> Tuple[List[Dict[str, Any]], str]:
     try:
         from faster_whisper import WhisperModel
     except ImportError as exc:
@@ -69,7 +69,7 @@ def faster_whisper_runner(path: Path, model: str, language: Optional[str]) -> Tu
             "Download it yourself first, or choose another model with --whisper-model"
         ) from exc
     try:
-        raw_segments, info = engine.transcribe(str(path), language=language, word_timestamps=True, vad_filter=True)
+        raw_segments, info = engine.transcribe(str(path), language=language, word_timestamps=True, vad_filter=vad)
         segments = []
         for seg in raw_segments:
             segments.append(
