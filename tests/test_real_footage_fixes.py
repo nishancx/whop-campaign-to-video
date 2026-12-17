@@ -263,6 +263,32 @@ class HookExampleExtractionTests(unittest.TestCase):
         spec = spec_from('Hook ideas:\n"oh we will so be there @brand"\n"tag a friend #nye party now"')
         self.assertEqual(spec.hook_examples, [])
 
+    def test_quotes_under_an_example_on_screen_text_heading(self):
+        text = (
+            "Add on-screen text reacting to how well she sings.\n"
+            "Example On-Screen Text / Captions:\n"
+            "\"Wait, why does she sound so good?\"\n"
+            "\"Her voice is actually unreal.\"\n"
+            "\"Can we talk about how well she sings?\"\n"
+        )
+        spec = spec_from(text)
+        self.assertEqual(spec.hook_examples[:2], ["Wait, why does she sound so good?", "Her voice is actually unreal."])
+        self.assertEqual(spec.caption_examples[:3], spec.hook_examples[:3])
+
+    def test_quotes_far_below_an_example_heading_are_ignored(self):
+        text = "Example captions:\n" + "\n".join(f"filler line {i}" for i in range(10)) + "\n\"a quote that sits far below the heading\"\n"
+        self.assertEqual(spec_from(text).hook_examples, [])
+
+    def test_example_text_with_handles_is_skipped(self):
+        self.assertEqual(spec_from('Example text:\n"tag @someone for more fun"\n"use #party tonight friends"').hook_examples, [])
+
+    def test_brief_example_text_becomes_the_default_hook_when_there_is_no_speech(self):
+        spec = spec_from('Example On-Screen Text:\n"Wait, why does she sound so good?"\n"Her voice is actually unreal."\n')
+        p = plan.deterministic_plan(spec, "official_clip", [], 20.0)
+        self.assertEqual(p.hook_text, "Wait, why does she sound so good?")
+        self.assertEqual(p.caption.split("\n")[0], "Wait, why does she sound so good?")
+        self.assertIn("Her voice is actually unreal.", p.hook_variants)
+
     def test_no_hook_heading_no_examples(self):
         self.assertEqual(spec_from('Say "this is a quote with words" anywhere').hook_examples, [])
 

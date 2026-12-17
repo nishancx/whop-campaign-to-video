@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import cli, download, extract, ingest, pick, transcribe
+from . import cli, download, extract, ingest, pick, reach, transcribe
 from .llm import build_client
 from .models import CampaignSpec
 from .route import route
@@ -63,7 +63,7 @@ def _step(number: int, total: int, text: str) -> None:
 
 
 def slugify(name: str, limit: int = 28) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    slug = re.sub(r"[^a-z0-9]+", "-", reach.ascii_fold(name).lower()).strip("-")
     return (slug[:limit].strip("-")) or "campaign"
 
 

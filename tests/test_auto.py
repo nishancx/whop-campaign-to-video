@@ -49,6 +49,14 @@ def make_page(logged_in=False, hidden=0, guidelines="Caption must include #Show.
 
 
 
+class SlugTests(unittest.TestCase):
+    def test_slug_folds_accents_and_stays_short(self):
+        self.assertEqual(auto.slugify("Sophia Galaté - $2 per 1k Views"), "sophia-galate-2-per-1k-views")
+        self.assertEqual(auto.slugify("Countdown NYE '26 | Repository Edits + Reposts"), "countdown-nye-26-repository")
+        self.assertEqual(auto.slugify("!!!"), "campaign")
+        self.assertLessEqual(len(auto.slugify("a" * 80)), 28)
+
+
 class PageShapeTests(unittest.TestCase):
     def test_finds_detail_in_the_second_array(self):
         data = ingest.find_campaign(make_page())

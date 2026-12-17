@@ -211,6 +211,26 @@ def _caption_keywords(text: str) -> List[str]:
     return _dedupe(words)[:8]
 
 
+_EXAMPLE_HEADING = re.compile(
+    r"example[^\n]{0,40}(?:text|captions?|hooks?|on-?screen)|(?:text|captions?|hooks?)[^\n]{0,20}examples?", re.I
+)
+
+
+def _example_block_quotes(text: str) -> List[str]:
+    """Quoted lines under a heading such as 'Example On-Screen Text / Captions:'."""
+    lines = text.splitlines()
+    found: List[str] = []
+    for i, line in enumerate(lines):
+        if not _EXAMPLE_HEADING.search(line):
+            continue
+        for near in lines[i : i + 7]:
+            for quote in re.findall(r"[“\"]([^”\"\n]{8,120})[”\"]", near):
+                words = quote.split()
+                if 3 <= len(words) <= 14 and "@" not in quote and "#" not in quote:
+                    found.append(quote.strip())
+    return _dedupe(found)[:6]
+
+
 def _caption_examples(text: str) -> List[str]:
     """Sample captions the brief offers, from 'e.g. "..."', 'Example caption: ...' and 'Optional Caption: ...'."""
     found: List[str] = []
@@ -356,8 +376,8 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         categories=list(raw.get("categories") or []),
         target_regions=reach.extract_regions(text),
         caption_keywords=_caption_keywords(text),
-        caption_examples=_caption_examples(text),
-        hook_examples=_hook_examples(text),
+        caption_examples=_dedupe(_caption_examples(text) + _example_block_quotes(text))[:6],
+        hook_examples=_dedupe(_hook_examples(text) + _example_block_quotes(text))[:6],
         footage_has_text=bool(
             re.search(
                 r"clips? with text|text clips|with text overlays?|already (?:has|have|includes?|contains?) text|burned[- ]in (?:text|captions)",

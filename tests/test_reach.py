@@ -117,6 +117,11 @@ class HashtagTests(unittest.TestCase):
         self.assertIn("#entertainment", extras)
         self.assertIn("#gaming", reach.plan_hashtags(CampaignSpec(name="Cool Gameplay Clips", categories=["Gaming"]), "")["extra"])
 
+    def test_accented_letters_are_folded_not_dropped(self):
+        self.assertEqual(reach.subject_tag("Sophia Galaté"), "#SophiaGalate")
+        self.assertEqual(reach.subject_tag("Beyoncé Knowles"), "#BeyonceKnowles")
+        self.assertEqual(reach.ascii_fold("Zoë Müller ñ"), "Zoe Muller n")
+
     def test_subject_tag_limits(self):
         self.assertEqual(reach.subject_tag("Beast Games"), "#BeastGames")
         self.assertEqual(reach.subject_tag("Countdown NYE '26"), "#CountdownNYE26")

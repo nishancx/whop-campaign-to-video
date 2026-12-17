@@ -7,6 +7,7 @@ result for any account. The plan says so, and it never overrides a brief's own r
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -80,8 +81,13 @@ BASIS = (
 )
 
 
+def ascii_fold(text: str) -> str:
+    """Turn accented letters into plain ones: "Galaté" becomes "Galate"."""
+    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+
+
 def _clean(tag: str) -> str:
-    return "#" + re.sub(r"[^A-Za-z0-9]", "", tag.lstrip("#"))
+    return "#" + re.sub(r"[^A-Za-z0-9]", "", ascii_fold(tag.lstrip("#")))
 
 
 def extract_regions(text: str) -> List[str]:
