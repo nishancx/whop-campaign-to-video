@@ -93,7 +93,8 @@ def make_video(args: argparse.Namespace) -> int:
         log.error("%s", exc)
         return 5
 
-    report = qa.summarise(qa.run_checks(spec, video_plan, final_info))
+    spoken = planner.window_text(segments, video_plan.start, video_plan.end)
+    report = qa.summarise(qa.run_checks(spec, video_plan, final_info, spoken), spec)
     _write(out_dir / "plan.json", json.dumps(video_plan.to_dict(), indent=2, ensure_ascii=False))
     _write(out_dir / "caption.txt", video_plan.caption + "\n")
     _write(out_dir / "qa.json", json.dumps(report, indent=2))

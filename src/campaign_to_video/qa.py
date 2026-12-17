@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from .models import CampaignSpec, VideoPlan
 
@@ -23,7 +23,32 @@ def _has(text: str, needle: str) -> bool:
     return needle.lower() in text.lower()
 
 
-def run_checks(spec: CampaignSpec, plan: VideoPlan, info: Dict[str, float]) -> List[Check]:
+def _looks_non_english(text: str) -> bool:
+    words = re.findall(r"[A-Za-z']+", text.lower())
+    if len(words) < 8:
+        return False
+    common = {"the", "and", "to", "of", "a", "in", "is", "for", "you", "that", "it", "this", "was"}
+    return sum(1 for w in words if w in common) / len(words) < 0.06
+
+
+def manual_review(spec: CampaignSpec) -> List[str]:
+    """Rules a script cannot verify. A person must confirm them before posting."""
+    items: List[str] = []
+    if spec.official_footage_only:
+        items.append("Confirm the source file came from the approved footage folder")
+    if spec.no_ai_voice:
+        items.append("Confirm there is no AI voice or narration")
+    if spec.tier1_percent:
+        items.append(f"Post from an account with {spec.tier1_percent:g}%+ Tier 1 audience")
+    if spec.engagement_floor:
+        items.append(f"Keep likes visible and engagement at {spec.engagement_floor:g}%+")
+    items += [f"Avoid: {rule}" for rule in spec.rejection_rules]
+    return items
+
+
+def run_checks(
+    spec: CampaignSpec, plan: VideoPlan, info: Dict[str, float], spoken_text: str = ""
+) -> List[Check]:
     checks: List[Check] = []
     duration = info.get("duration", 0.0)
     if spec.min_len is not None:
@@ -51,8 +76,19 @@ def run_checks(spec: CampaignSpec, plan: VideoPlan, info: Dict[str, float]) -> L
     hits = [b for b in spec.banned_words if re.search(rf"\b{re.escape(b)}\b", visible, re.I)]
     checks.append(Check("banned_words", not hits, ", ".join(hits) or "none"))
     checks.append(Check("caption_length", len(caption) <= MAX_CAPTION, f"{len(caption)} chars"))
+
+    if spec.hashtags_last and spec.required_hashtags:
+        last = caption.strip().split()[-1] if caption.strip() else ""
+        checks.append(Check("hashtags_last", last.startswith("#"), f"caption ends with {last!r}"))
+    if spec.english_only:
+        if spoken_text.strip():
+            checks.append(Check("english_only", not _looks_non_english(spoken_text), "checked transcript"))
+        else:
+            checks.append(Check("english_only", True, "no transcript; not verified"))
     return checks
 
 
-def summarise(checks: List[Check]) -> Dict[str, object]:
-    return {"passed": all(c.ok for c in checks), "checks": [asdict(c) for c in checks]}
+def summarise(checks: List[Check], spec: Optional[CampaignSpec] = None) -> Dict[str, object]:
+    report: Dict[str, object] = {"passed": all(c.ok for c in checks), "checks": [asdict(c) for c in checks]}
+    report["manual_review"] = manual_review(spec) if spec else []
+    return report

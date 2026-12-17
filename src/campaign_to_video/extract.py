@@ -114,6 +114,16 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         if re.search(r"caption", line, re.I) and re.search(r"must (?:say|include|mention)|required caption", line, re.I):
             required_text += re.findall(r"[“\"]([^”\"]{3,100})[”\"]", line)
 
+    # Lines such as "2. Say Beast Games: World Champions is on Prime Video."
+    for line in text.splitlines():
+        say = re.match(r"^\s*(?:\d+[.)]\s*)?(?:Caption (?:must )?says?|Say)\s+([A-Z][^\n]{5,120}?)\.?\s*$", line)
+        if say:
+            required_text.append(say.group(1).strip())
+
+    rejection_rules = _dedupe(
+        [re.sub(r"^[❌🚫✖️\s]+", "", l).strip() for l in text.splitlines() if re.match(r"^\s*[❌🚫]", l)]
+    )[:25]
+
     banned: List[str] = []
     match = re.search(r"banned words[^:\n]*:\s*([^\n]+)", text, re.I)
     if match:
@@ -158,6 +168,17 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         disclosure=disclosure,
         tags=mentions,
         banned_words=banned,
+        hashtags_last=bool(re.search(r"end (?:every video |your caption |the caption )?with\s+#", text, re.I)),
+        no_ai_voice=bool(
+            re.search(r"\bno ai[- ](?:voice|voiceover|narration)|ai voiceovers?[^.\n]{0,40}(?:not allowed|banned)", text, re.I)
+        ),
+        english_only=bool(
+            re.search(r"english (?:content )?only|only[^.\n]{0,20}in english|(?:post|posts|posted) in english|^language:\s*english", text, re.I | re.M)
+        ),
+        official_footage_only=bool(
+            re.search(r"approved (?:folder|footage)|official (?:footage|assets|content) only|only (?:from )?(?:the )?official", text, re.I)
+        ),
+        rejection_rules=rejection_rules,
         language="en",
         tier1_percent=_first_float(
             [r"(\d{2})\s*%\+?[^.\n]{0,70}?\b(?:US|UK|T1|Tier\s*1)\b"], text

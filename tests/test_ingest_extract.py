@@ -171,6 +171,44 @@ class ExtractTests(unittest.TestCase):
         self.assertEqual(extract.llm_fill(self.spec, self.raw, client).to_dict(), before)
 
 
+BEAST_DOC = """STEP 5 / Cut the clip
+Vertical 9:16
+No AI voiceovers, AI narration, or AI-cloned voices
+English content only
+Use only footage from the approved folder.
+STEP 6 / Write the caption and on-screen text
+Every caption must do 3 things.
+1. Say what happens in the clip. Example: a close call or a big reaction.
+2. Say Beast Games: World Champions is on Prime Video.
+3. End with #PrimePartner #BeastGames
+STEP 7 / What gets you rejected
+❌ Political angles, or jokes about a country or nationality
+❌ Reposting another creator's video
+❌ Paid promotion or ads of any kind = permanent ban
+"""
+
+
+class RealBriefTests(unittest.TestCase):
+    def setUp(self):
+        raw = ingest.normalise_campaign(DETAIL)
+        raw["docs"] = {"doc": BEAST_DOC}
+        self.spec = extract.extract_heuristic(raw)
+
+    def test_caption_phrase_from_say_line(self):
+        self.assertIn("Beast Games: World Champions is on Prime Video", self.spec.required_text)
+        self.assertNotIn("what happens in the clip", " ".join(self.spec.required_text))
+
+    def test_content_flags(self):
+        self.assertTrue(self.spec.no_ai_voice)
+        self.assertTrue(self.spec.english_only)
+        self.assertTrue(self.spec.official_footage_only)
+        self.assertTrue(self.spec.hashtags_last)
+
+    def test_rejection_rules(self):
+        self.assertEqual(len(self.spec.rejection_rules), 3)
+        self.assertTrue(self.spec.rejection_rules[0].startswith("Political angles"))
+
+
 class ParseJsonTests(unittest.TestCase):
     def test_extracts_object_from_prose(self):
         self.assertEqual(parse_json_object('Sure: {"a": {"b": "}"}} done'), {"a": {"b": "}"}})

@@ -88,13 +88,20 @@ def build_caption(spec: CampaignSpec, body: str) -> str:
     """Body, required phrases, then disclosure and hashtags, then tags."""
     lines = [body.strip()] if body.strip() else []
     lines += spec.required_text
+    mentions = ["@" + t for t in spec.tags]
     tags: List[str] = []
     for tag in spec.disclosure + spec.required_hashtags:
         if tag.lower() not in (t.lower() for t in tags):
             tags.append(tag)
-    tags += ["@" + t for t in spec.tags]
-    if tags:
-        lines.append(" ".join(tags))
+    if spec.hashtags_last:
+        # Briefs that say "end with #tags" need the hashtags as the final words.
+        if mentions:
+            lines.append(" ".join(mentions))
+        tail = tags
+    else:
+        tail = tags + mentions
+    if tail:
+        lines.append(" ".join(tail))
     return "\n".join(lines)
 
 

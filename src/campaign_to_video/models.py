@@ -37,6 +37,12 @@ class CampaignSpec:
     disclosure: List[str] = field(default_factory=list)
     tags: List[str] = field(default_factory=list)
     banned_words: List[str] = field(default_factory=list)
+    hashtags_last: bool = False  # caption must end with the required hashtags
+    # content rules
+    no_ai_voice: bool = False
+    english_only: bool = False
+    official_footage_only: bool = False
+    rejection_rules: List[str] = field(default_factory=list)  # human-review items, not machine-checkable
     # audience
     language: str = "en"
     tier1_percent: Optional[float] = None

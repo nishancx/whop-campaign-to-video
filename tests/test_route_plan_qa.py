@@ -78,6 +78,11 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(lines[1], "Watch Example Show")
         self.assertEqual(lines[2], "#Ad #ExampleShow @exampleshow")
 
+    def test_hashtags_last_puts_mentions_before_tags(self):
+        caption = plan.build_caption(spec(hashtags_last=True), "A line")
+        self.assertEqual(caption.split("\n")[-1], "#Ad #ExampleShow")
+        self.assertIn("@exampleshow", caption)
+
     def test_deterministic_plan_passes_qa(self):
         p = plan.deterministic_plan(spec(), "official_clip", SEGMENTS, 40)
         info = {"width": 1080, "height": 1920, "duration": p.end - p.start}
@@ -117,6 +122,30 @@ class QATests(unittest.TestCase):
             {"min_length", "aspect_9_16", "required_caption_text", "required_hashtags", "disclosure", "tag_mentions", "banned_words"}
             <= failed
         )
+
+    def test_hashtags_last_check(self):
+        s = spec(hashtags_last=True)
+        p = self.good_plan()  # ends with a mention
+        self.assertIn("hashtags_last", self.names_failed(p, {"width": 1080, "height": 1920, "duration": 20}, s))
+        p.caption = "Watch Example Show @exampleshow\n#Ad #ExampleShow"
+        self.assertNotIn("hashtags_last", self.names_failed(p, {"width": 1080, "height": 1920, "duration": 20}, s))
+
+    def test_english_only_check(self):
+        s = spec(english_only=True)
+        info = {"width": 1080, "height": 1920, "duration": 20}
+        spanish = "Promovirajte novu pjesmu kroz kreativne videe na TikToku danas svima odmah"
+        checks = qa.run_checks(s, self.good_plan(), info, spanish)
+        self.assertIn("english_only", {c.name for c in checks if not c.ok})
+        english = "This is the story of how the team won it all in the end."
+        checks = qa.run_checks(s, self.good_plan(), info, english)
+        self.assertNotIn("english_only", {c.name for c in checks if not c.ok})
+
+    def test_manual_review_lists_unverifiable_rules(self):
+        s = spec(official_footage_only=True, no_ai_voice=True, rejection_rules=["No reposts"], tier1_percent=40)
+        items = qa.manual_review(s)
+        self.assertEqual(len(items), 4)
+        self.assertTrue(any("approved footage folder" in i for i in items))
+        self.assertIn("manual_review", qa.summarise([], s))
 
     def test_missing_hook(self):
         p = self.good_plan()
