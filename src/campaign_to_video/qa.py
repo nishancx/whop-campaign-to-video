@@ -47,7 +47,11 @@ def manual_review(spec: CampaignSpec) -> List[str]:
 
 
 def run_checks(
-    spec: CampaignSpec, plan: VideoPlan, info: Dict[str, float], spoken_text: str = ""
+    spec: CampaignSpec,
+    plan: VideoPlan,
+    info: Dict[str, float],
+    spoken_text: str = "",
+    language: str = "",
 ) -> List[Check]:
     checks: List[Check] = []
     duration = info.get("duration", 0.0)
@@ -98,7 +102,9 @@ def run_checks(
         last = caption.strip().split()[-1] if caption.strip() else ""
         checks.append(Check("hashtags_last", last.startswith("#"), f"caption ends with {last!r}"))
     if spec.english_only:
-        if spoken_text.strip():
+        if language:
+            checks.append(Check("english_only", language == "en", f"speech language: {language}"))
+        elif spoken_text.strip():
             checks.append(Check("english_only", not _looks_non_english(spoken_text), "checked transcript"))
         else:
             checks.append(Check("english_only", True, "no transcript; not verified"))

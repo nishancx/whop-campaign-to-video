@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from . import extract, ingest, plan as planner, qa
+from . import extract, ingest, plan as planner, qa, transcribe
 from .build import BuildError, build_video, probe
 from .llm import claude_client, qwen_client
 from .models import CampaignSpec, Segment
@@ -25,6 +25,8 @@ def _parser() -> argparse.ArgumentParser:
     mv.add_argument("url")
     mv.add_argument("--footage", type=Path, help="local source video (download it from the brief links first)")
     mv.add_argument("--transcript", type=Path, help="Whisper-style JSON transcript of the footage")
+    mv.add_argument("--transcribe", action="store_true", help="transcribe the footage with local faster-whisper")
+    mv.add_argument("--whisper-model", default=transcribe.DEFAULT_MODEL, help="model name; must be cached locally")
     mv.add_argument("--html", type=Path, help="saved campaign page, for pages that need a login")
     mv.add_argument("--cache", type=Path, default=Path("cache"))
     mv.add_argument("--out", type=Path, default=Path("out"))
@@ -69,10 +71,16 @@ def make_video(args: argparse.Namespace) -> int:
         log.error("supply --footage. Brief footage links: %s", ", ".join(spec.footage_links) or "none found")
         return 4
 
+    language = ""
     try:
         info = probe(args.footage)
-        segments: List[Segment] = planner.load_transcript(args.transcript) if args.transcript else []
-    except (BuildError, ValueError) as exc:
+        segments: List[Segment] = []
+        if args.transcript:
+            segments = planner.load_transcript(args.transcript)
+        elif args.transcribe:
+            segments, language, saved = transcribe.transcribe(args.footage, args.cache, args.whisper_model)
+            log.info("transcript saved to %s (language %s, %d segments)", saved, language or "?", len(segments))
+    except (BuildError, ValueError, transcribe.TranscribeError) as exc:
         log.error("%s", exc)
         return 4
 
@@ -94,7 +102,7 @@ def make_video(args: argparse.Namespace) -> int:
         return 5
 
     spoken = planner.window_text(segments, video_plan.start, video_plan.end)
-    report = qa.summarise(qa.run_checks(spec, video_plan, final_info, spoken), spec)
+    report = qa.summarise(qa.run_checks(spec, video_plan, final_info, spoken, language), spec)
     _write(out_dir / "plan.json", json.dumps(video_plan.to_dict(), indent=2, ensure_ascii=False))
     _write(out_dir / "caption.txt", video_plan.caption + "\n")
     _write(out_dir / "qa.json", json.dumps(report, indent=2))

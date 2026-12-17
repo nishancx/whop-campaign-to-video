@@ -10,6 +10,10 @@ requires-python = ">=3.9"
 # Pillow (tested with 11.3.0) is the only third-party dependency. It renders caption frames.
 dependencies = ["Pillow==11.3.0"]
 
+[project.optional-dependencies]
+# Local speech-to-text for the transcribe step. Models are never downloaded automatically.
+transcribe = ["faster-whisper==1.2.1"]
+
 [project.scripts]
 campaign-to-video = "campaign_to_video.cli:main"
 

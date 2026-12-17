@@ -13,6 +13,7 @@ Phase 1: official-footage clips and sound edits. Output is files only.
 - **Python** 3.9 or newer
 - **Pillow** 11.3.0 (renders hook and caption frames)
 - **ffmpeg and ffprobe** on the PATH
+- **faster-whisper** 1.2.1 (optional, for `--transcribe`): `pip install "campaign-to-video[transcribe]"`
 
 ## Usage
 
@@ -24,7 +25,8 @@ PYTHONPATH=src python3 -m campaign_to_video make-video <campaign-url> \
 - **Output:** `out/<campaign_id>/` holds `video.mp4`, `caption.txt`, `plan.json`, `spec.json`, `qa.json`.
 - **Login pages:** save the campaign page as HTML and pass `--html page.html`.
 - **Footage:** download it from the brief links yourself, then pass `--footage`.
-- **Transcript:** Whisper-style JSON with `segments` and optional `words`.
+- **Transcript:** pass `--transcript file.json` (Whisper-style JSON with `segments` and optional `words`), or add `--transcribe` to run local faster-whisper on the footage.
+- **Whisper models:** `--whisper-model small` is the default. The model must already be in the local cache. The tool never downloads models. Transcripts are cached under `cache/transcripts/`.
 - **LLM mode:** add `--llm` to fill gaps with Qwen and plan with Claude.
 - **Check only:** add `--spec-only` to stop after extraction and routing.
 
