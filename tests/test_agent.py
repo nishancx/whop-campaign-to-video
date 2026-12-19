@@ -133,6 +133,19 @@ class InputTests(Base):
                 agent.parse_reply(bad)
         self.assertEqual(agent.parse_reply(json.dumps({"result": 'x {"montage":"on"}', "total_cost_usd": 0.01}))[0], {"montage": "on"})
 
+    def test_a_saved_page_gives_the_campaign_without_claude(self):
+        cid = "11111111-2222-3333-4444-555555555555"
+        data = {"id": cid, "name": "Show Clipping", "configuration": {"content": {"guidelines": "Post clips. " * 30}}}
+        flight = '0:{"state":{"queries":' + json.dumps([{"queryKey": ["campaigns", "detail", cid], "state": {"data": data}}]) + "}}"
+        page = self.tmp / "saved.html"
+        page.write_text("<script>self.__next_f.push([1," + json.dumps(flight) + "])</script>")
+        run_dir, copy, _raw, spec, _warnings = agent.read_campaign(str(page), self.tmp / "runs")
+        self.assertEqual((run_dir.name, spec.name), (cid, "Show Clipping"))
+        self.assertTrue(Path(copy).is_file())
+        (self.tmp / "other.html").write_text("<p>hello</p>")
+        with self.assertRaises(agent.AgentError):
+            agent.read_campaign(str(self.tmp / "other.html"), self.tmp / "runs")
+
     def test_without_claude_installed(self):
         with mock.patch.object(agent.shutil, "which", return_value=None), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(agent.main(["https://x"]), 2)

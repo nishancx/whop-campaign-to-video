@@ -251,10 +251,11 @@ def read_campaign(campaign: str, runs: Path) -> Tuple[Path, str, Dict[str, Any],
     path = Path(campaign).expanduser()
     if path.is_file():
         html: Optional[str] = path.read_text(encoding="utf-8")
-        match = re.search(r"campaigns/([0-9a-f-]{36})", campaign) or re.search(r'"detail\\?",\\?"([0-9a-f-]{36})', html)
-        if not match:
-            raise AgentError("the saved page does not name its campaign")
-        url = f"https://contentrewards.com/c/campaigns/{match.group(1)}"
+        try:
+            found = str(ingest.find_campaign(html).get("id") or "")
+        except ingest.IngestError as exc:
+            raise AgentError(f"that file is not a saved campaign page: {exc}") from exc
+        url = f"https://contentrewards.com/c/campaigns/{found}"
     elif campaign.startswith("https://"):
         html, url = None, campaign
     else:
