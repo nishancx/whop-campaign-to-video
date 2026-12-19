@@ -83,6 +83,8 @@ def _parser() -> argparse.ArgumentParser:
     au.add_argument("--advisor", help="Ollama model that screens sources, checks frames and changes the title list during the run")
     au.add_argument("--status-file", type=Path, help="where the run writes what it is doing now")
     au.add_argument("--youtube-login", metavar="BROWSER", help="when YouTube blocks, retry with your login from this browser (such as chrome); off by default")
+    au.add_argument("--director", choices=("off", "claude", "local"), default="off",
+                    help="have a model look at every shot and cut a story edit from one relationship (campaign-agent turns this on)")
     au.add_argument("--montage", choices=("auto", "on", "off"), default="auto",
                     help="story montage for sound edits: several shots in order from one long video, with the song's lyrics. auto uses it for sound edits with no footage in the brief")
     au.add_argument("--shots", type=int, default=None, help="how many shots in a story montage (default: the guidelines)")

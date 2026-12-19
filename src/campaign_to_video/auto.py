@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import advisor as advising, cli, download, episodes, extract, guidelines, ingest, lyrics, montage, pick, reach, sourcing, stories, transcribe
+from . import advisor as advising, cli, director, download, episodes, extract, guidelines, ingest, lyrics, montage, pick, reach, sourcing, stories, transcribe
 from . import plan as planner
 from .llm import build_client
 from .models import CampaignSpec
@@ -268,7 +268,8 @@ def _stream_check(cache: Path, rules: Dict[str, Any]) -> Any:
 
 
 def _story_source(
-    args: Any, spec: CampaignSpec, rules: Any, folder: Path, llm: Any, notes: List[str], max_titles: int = 10
+    args: Any, spec: CampaignSpec, rules: Any, folder: Path, llm: Any, notes: List[str], max_titles: int = 10,
+    accept: Optional[Any] = None,
 ) -> Optional[Tuple[List[pick.Clip], Dict[str, Any], List[Dict[str, Any]]]]:
     """One movie or TV series and its footage: a long compilation, or else several separate scenes of it.
     The plan's rules decide what is acceptable. Returns (clips in story order, story plan, source records),
@@ -311,6 +312,8 @@ def _story_source(
         count = 1
         if scenes:
             source_rules["require_any_words"] = []  # a single scene does not call itself a compilation
+            if work.relationship:
+                source_rules["require_mood_words"] = []  # the happy scenes are not titled "sad"
             source_rules["reject_words"] = list(source_rules.get("reject_words") or []) + list(source_rules.get("scene_reject_words") or [])
             extra = {"montage": False, "queries": stories.scene_queries(work), "providers": ["youtube", "studios"]}
             count = max_scenes
@@ -333,6 +336,8 @@ def _story_source(
         return clips, records
 
     modes = [False, True] if rules.source.get("scenes_fallback") else [False]
+    if accept is not None:
+        modes = [True]  # the director needs both the happy scenes and the loss: separate scenes chosen by relationship
     for scenes in modes:  # every title is tried for a compilation before any is built from separate scenes
         queue, tried = list(works[:max_titles]), []
         while queue and len(tried) < max_titles:
@@ -349,6 +354,8 @@ def _story_source(
                     works[:] = queue + [w for w in works if w.title.lower() not in ahead]  # the next method uses the new order
                 continue
             clips, records = got
+            if accept is not None and not accept(clips, [str(r.get("title") or "") for r in records]):
+                continue
             if scenes:
                 order = stories.scene_order([str(r.get("title") or "") for r in records])
                 clips, records = [clips[k] for k in order], [records[k] for k in order]
@@ -385,7 +392,32 @@ def run_montage(args: Any, spec: CampaignSpec, raw: Dict[str, Any], url: str, ll
     length = max(length, (spec.min_len or 0.0) + 1.0)
     shots = int(args.shots or rules.story.get("shots") or 8)
     notes: List[str] = []
-    found = None if args.no_find else _story_source(args, spec, rules, folder, llm, notes)
+    who = getattr(args, "director", "off")
+    who = who if who in ("claude", "local") and lyric is not None else ""
+    edited: Dict[str, Any] = {}
+    looks = [0]
+
+    def accept(clips: List[pick.Clip], titles: List[str]) -> bool:
+        """Let the director look at these scenes and cut the edit. False sends the search to the next title."""
+        if looks[0] >= (director.MAX_LOOKS if who == "claude" else 4):
+            return False
+        looks[0] += 1
+        place = args.out / "work" / spec.campaign_id / "director"
+        song_file = None
+        try:
+            if lyric.audio and not args.silent:
+                song_file = lyrics.song_clip(lyric.audio, lyric.window_start, length, place / "song.m4a", float(rules.audio.get("fade_out_seconds", 0.4)))
+            edited.update(director.direct(
+                [(c.path, t) for c, t in zip(clips, titles)], lyric.segments, length, f"{lyric.title!r}: {spec.description[:200]}",
+                place / "edit.mp4", place, who, song_file, args.cache, int(rules.quality.get("crf", 17)),
+            ))
+        except (director.DirectorError, montage.MontageError, lyrics.LyricsError) as exc:
+            log.warning("the director turned these scenes down: %s", exc)
+            return False
+        edited["file"] = place / "edit.mp4"
+        return True
+
+    found = None if args.no_find else _story_source(args, spec, rules, folder, llm, notes, accept=accept if who else None)
     if found is None:
         print("\nNo single movie or TV series gave a usable source (English, 1080p or better, no burned-in subtitles).")
         print("Put one long video of a single title in this folder, or pass --queries:")
@@ -411,7 +443,10 @@ def run_montage(args: Any, spec: CampaignSpec, raw: Dict[str, Any], url: str, ll
             log.warning("the video will be silent: %s", exc)
     print(f"      {shots} shots in time order from {story['work']}", flush=True)
     try:
-        if story["mode"] == "scenes":
+        if edited:
+            storyclip = edited["file"]
+            picks = [montage.Excerpt(b["start"], b["length"]) for b in edited["beats"]]
+        elif story["mode"] == "scenes":
             storyclip, picks = montage.make_story_from_scenes([c.path for c in clips], work / "story.mp4", length, shots, audio=song, crf=int(rules.quality.get("crf", 17)))
         else:
             storyclip, picks = montage.make_story_clip(clip.path, work / "story.mp4", length, shots, audio=song, crf=int(rules.quality.get("crf", 17)))
@@ -438,6 +473,8 @@ def run_montage(args: Any, spec: CampaignSpec, raw: Dict[str, Any], url: str, ll
         if args.llm_provider:
             build_args += ["--llm-provider", args.llm_provider]
     build_args += _passthrough(args)
+    if edited:
+        build_args += ["--retention", "off"]  # the director already moves the camera and places the cuts
     code = cli.make_video(parser.parse_args(build_args), preloaded=(raw, spec))
     used = pick.load_used(args.cache, spec.campaign_id)
     used.update(c.key for c in clips)
@@ -447,6 +484,9 @@ def run_montage(args: Any, spec: CampaignSpec, raw: Dict[str, Any], url: str, ll
         _review(args, made, spec.description or spec.name)
         return _finish(args, made, started)
     how = [f"a story of {len(picks)} shots in time order, all from one {story['kind']}: {story['work']}"]
+    if edited:
+        how = [f"edited by a director model that looked at {edited['shots_seen']} shots of {story['work']}",
+               f"relationship: {edited['relationship']}", f"story: {edited['story']}"]
     how += [f"  shot {b['shot']}: {b['role']}" for b in story["beats"]]
     if story["mode"] == "scenes":
         how.append("cut from several separate scenes, ordered by episode number or by what their titles say; check that the order tells the story")

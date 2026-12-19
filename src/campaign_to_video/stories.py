@@ -67,6 +67,7 @@ class Work:
     title: str  # without "(film)" and the like
     kind: str  # "film" or "TV series"
     page: str = ""  # the Wikipedia page title
+    relationship: str = ""  # the two people the story is about, such as "Carl and Ellie"
     popularity: int = 0  # Wikipedia page views over the last months: a free sign of how many people know the title
 
     @property
@@ -233,9 +234,10 @@ def parse_titles(text: str, used: Optional[set] = None) -> List[Work]:
     """Titles given as "Name|film;Name|TV series", leaving out ones used before."""
     works = []
     for item in (text or "").split(";"):
-        name, _, kind = item.partition("|")
+        name, _, rest = item.partition("|")
+        kind, _, relationship = rest.partition("|")
         if name.strip() and name.strip().lower() not in (used or set()):
-            works.append(Work(name.strip(), "film" if kind.strip().lower() == "film" else "TV series"))
+            works.append(Work(name.strip(), "film" if kind.strip().lower() == "film" else "TV series", relationship=relationship.strip()))
     return works
 
 
@@ -250,6 +252,9 @@ def story_queries(work: Work) -> List[str]:
 
 def scene_queries(work: Work) -> List[str]:
     """YouTube searches for single emotional scenes of one title."""
+    if work.relationship:  # a story needs both: the bond while it lasts, and the loss
+        who = f"{work.relationship} {work.title}"
+        return [f"{who} happy moments scene", f"{who} love scene", f"{who} death goodbye scene", f"{who} grief missing them scene"]
     return [
         f"{work.title} {work.word} death scene",
         f"{work.title} {work.word} goodbye scene",

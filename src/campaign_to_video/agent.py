@@ -29,7 +29,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import download, extract, ingest, route
+from . import download, extract, ideas, ingest, route
 from .models import CampaignSpec
 
 log = logging.getLogger("campaign_to_video.agent")
@@ -60,6 +60,10 @@ or series per story edit) and the brief's caption, hashtag, length and shape rul
 - montage: "on" for a sound or story edit cut to a song, "off" for clips of given footage, "auto" if unsure.
 - titles: for a story edit, up to 8 well-known English-language movies or series whose emotional scenes are easy
   to find on YouTube in 1080p, best first. Never ones already listed as tried and failed.
+  For each give the relationship the story is about, as two character names ("Carl and Ellie"): two people who love
+  each other, with well-known happy scenes AND a loss. The relationship must fit what the song says.
+  Before you answer, weigh at least 4 different choices: what stops a viewer in the first second, is the bond clear,
+  do the scenes really exist. Put the best first.
 - queries: for other searches, up to 6 YouTube search phrases.
 - count (1-5), shots (4-12), song_seconds (10-60), title (on-screen text), cast (a name from the brief's cast).
 - missing: things the brief demands that these fields and the rules cannot do.
@@ -69,7 +73,7 @@ SCHEMA = {
     "type": "object",
     "properties": {
         "montage": {"type": "string", "enum": ["auto", "on", "off"]},
-        "titles": {"type": "array", "items": {"type": "object", "properties": {"title": {"type": "string"}, "kind": {"type": "string", "enum": ["film", "TV series"]}}, "required": ["title", "kind"]}},
+        "titles": {"type": "array", "items": {"type": "object", "properties": {"title": {"type": "string"}, "kind": {"type": "string", "enum": ["film", "TV series"]}, "relationship": {"type": "string"}}, "required": ["title", "kind", "relationship"]}},
         "queries": {"type": "array", "items": {"type": "string"}},
         "count": {"type": "integer"},
         "shots": {"type": "integer"},
@@ -160,6 +164,35 @@ def local_request(prompt: str, model: str) -> Dict[str, Any]:
     }
 
 
+def talk_local(model: str, post: Poster = _post) -> ideas.Ask:
+    """A local model for the idea rounds: free text or a given shape."""
+    def ask(prompt: str, shape: Optional[Dict[str, Any]]) -> Any:
+        body = local_request(prompt, model)
+        body["options"]["temperature"] = 0.7  # choices must differ
+        body["keep_alive"] = "5m"  # several rounds: keep it loaded between them
+        if shape is None:
+            body.pop("format")
+        else:
+            body["format"] = shape
+        content = str((post(f"{OLLAMA}/api/chat", body).get("message") or {}).get("content") or "")
+        if shape is None:
+            return content
+        try:
+            data = json.loads(content)
+        except json.JSONDecodeError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    return ask
+
+
+def unload_local(model: str, post: Poster = _post) -> None:
+    try:
+        post(f"{OLLAMA}/api/generate", {"model": model, "keep_alive": 0})
+    except AgentError as exc:
+        log.warning("could not unload the local model: %s", exc)
+
+
 def ask_local(prompt: str, model: str, post: Poster = _post) -> Dict[str, Any]:
     reply = post(f"{OLLAMA}/api/chat", local_request(prompt, model))
     try:
@@ -187,7 +220,10 @@ def clean(plan: Dict[str, Any], spec: CampaignSpec) -> Dict[str, Any]:
     titles = []
     for item in plan.get("titles") or []:
         if isinstance(item, dict) and text(item.get("title"), 80):
-            titles.append({"title": text(item["title"], 80), "kind": "film" if item.get("kind") == "film" else "TV series"})
+            entry = {"title": text(item["title"], 80), "kind": "film" if item.get("kind") == "film" else "TV series"}
+            if text(item.get("relationship"), 60):
+                entry["relationship"] = text(item.get("relationship"), 60)
+            titles.append(entry)
     out["titles"] = titles[:8]
     out["queries"] = [q for q in (text(q, 80) for q in plan.get("queries") or []) if q][:6]
     for key, low, high in (("count", 1, 5), ("shots", 4, 12), ("song_seconds", 10, 60)):
@@ -220,7 +256,7 @@ def options(plan: Dict[str, Any]) -> List[str]:
     """The plan as options of the video tool."""
     args = ["--montage", plan["montage"], "--no-llm"]
     if plan.get("titles"):
-        args += ["--titles", ";".join(f"{t['title']}|{t['kind']}" for t in plan["titles"])]
+        args += ["--titles", ";".join("|".join([t["title"], t["kind"]] + ([t["relationship"]] if t.get("relationship") else [])) for t in plan["titles"])]
     if plan.get("queries"):
         args += ["--queries", ";".join(plan["queries"])]
     for key, flag in (("count", "-n"), ("shots", "--shots"), ("song_seconds", "--song-seconds"), ("title", "--title"), ("cast", "--cast")):
@@ -283,6 +319,25 @@ class Campaign:
         self.plan_file.write_text(json.dumps(plan, indent=2, ensure_ascii=False), encoding="utf-8")
         return plan
 
+    def story_brief(self, spec: CampaignSpec) -> bool:
+        """A sound or edit campaign that gives no footage: the choice of story decides everything."""
+        return not spec.footage_links and bool(re.search(r"\bedits?\b|\bsound\b|\bsong\b", f"{spec.name} {spec.description}", re.I))
+
+    def think(self, brief: str, spec: CampaignSpec) -> Optional[Dict[str, Any]]:
+        """The idea rounds. None if they give nothing, so the single question is asked instead."""
+        def report(step: str, detail: str) -> None:
+            print(f"  {step}: {detail}", flush=True)
+
+        try:
+            plan = clean(ideas.rounds(brief, talk_local(self.local_model, self.poster), self.dir / "ideas.json", report), spec)
+        except (ideas.IdeasError, AgentError) as exc:
+            log.warning("the idea rounds failed: %s", exc)
+            return None
+        finally:
+            unload_local(self.local_model, self.poster)
+        self.plan_file.write_text(json.dumps(plan, indent=2, ensure_ascii=False), encoding="utf-8")
+        return plan
+
     def saved_plan(self, spec: CampaignSpec) -> Optional[Dict[str, Any]]:
         try:
             return clean(json.loads(self.plan_file.read_text(encoding="utf-8")), spec)
@@ -292,6 +347,9 @@ class Campaign:
     def execute(self, page: str, spec: CampaignSpec, raw: Dict[str, Any], warnings: List[str], replan: bool = False) -> Dict[str, Any]:
         brief = brief_text(spec, raw, warnings)
         plan = None if replan else self.saved_plan(spec)
+        if plan is None and self.planner == "local" and self.story_brief(spec):
+            print(f"[plan] talking it through with {self.who}", flush=True)
+            plan = self.think(brief, spec)
         if plan is None:
             print(f"[plan] asking {self.who} for a plan", flush=True)
             plan = self.ask(f"{FIELDS}\n\n{brief}\n\nWrite the plan.", spec)
@@ -303,7 +361,7 @@ class Campaign:
                 return self.report("stopped", plan, plan["stop"])
             print(f"[run {attempt + 1}] {' '.join(options(plan))[:160]}", flush=True)
             log_file = self.dir / f"run{self.suffix}-{attempt + 1}.log"
-            code = self.runner(["auto", page, "--cache", str(self.dir / "cache"), "--out", str(self.out)] + options(plan) + self.advising(), log_file)
+            code = self.runner(["auto", page, "--cache", str(self.dir / "cache"), "--out", str(self.out)] + options(plan) + self.advising() + ["--director", "local" if self.planner == "local" else "claude"], log_file)
             if code == 0 and self.videos():
                 return self.report("passed", plan, "")
             tail = log_file.read_text(encoding="utf-8", errors="replace")[-LOG_CHARS:] if log_file.is_file() else ""
