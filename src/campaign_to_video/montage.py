@@ -36,6 +36,7 @@ class MontageError(Exception):
 class Excerpt:
     start: float
     length: float
+    src: Optional[Path] = None  # the file it comes from, when the story uses several
 
 
 def scene_times(src: Path, runner: Optional[Callable[[List[str]], str]] = None) -> List[float]:
@@ -122,7 +123,7 @@ def stitch(src: Path, picks: List[Excerpt], out: Path, runner: Optional[Callable
         for i, pick in enumerate(picks):
             part = Path(tmp) / f"part{i:02d}.mp4"
             run([
-                "ffmpeg", "-y", "-loglevel", "error", "-ss", f"{pick.start:.3f}", "-i", str(src), "-t", f"{pick.length:.3f}", "-an",
+                "ffmpeg", "-y", "-loglevel", "error", "-ss", f"{pick.start:.3f}", "-i", str(pick.src or src), "-t", f"{pick.length:.3f}", "-an",
                 "-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-pix_fmt", "yuv420p", str(part),
             ])
@@ -158,3 +159,30 @@ def make_story_clip(src: Path, out: Path, total_length: float, shots: int = 8, c
     length = total_length / shots
     picks = drop_dark(src, plan_excerpts(cuts, duration, shots, length), cuts, duration)
     return stitch(src, picks, out, audio=audio, crf=crf), picks
+
+
+def shots_per_scene(scenes: int, shots: int) -> List[int]:
+    """How many shots each scene gives: as equal as possible, the later scenes taking any extra."""
+    base, extra = divmod(shots, scenes)
+    return [base + (1 if i >= scenes - extra else 0) for i in range(scenes)]
+
+
+def make_story_from_scenes(
+    scenes: List[Path], out: Path, total_length: float, shots: int = 8, audio: Optional[Path] = None, crf: int = 17,
+    cutter: Callable[[Path], List[float]] = scene_times,
+) -> Tuple[Path, List[Excerpt]]:
+    """Cut one story from several scene files, given in story order. Each scene gives its share of the shots."""
+    if not scenes:
+        raise MontageError("there are no scenes to cut from")
+    scenes = scenes[:shots]
+    length = total_length / shots
+    picks: List[Excerpt] = []
+    for path, count in zip(scenes, shots_per_scene(len(scenes), shots)):
+        try:
+            duration = probe(path)["duration"]
+        except BuildError as exc:
+            raise MontageError(str(exc)) from exc
+        cuts = cutter(path)
+        own = drop_dark(path, plan_excerpts(cuts, duration, count, length), cuts, duration)
+        picks += [Excerpt(p.start, p.length, path) for p in own]
+    return stitch(scenes[0], picks, out, audio=audio, crf=crf), picks

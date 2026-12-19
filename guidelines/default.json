@@ -86,7 +86,7 @@
           "meme",
           "memes"
         ],
-        "note": "a source is a compilation of many scenes from the title (so the story has an arc), not one scene, and not people reacting to it, talking about it or editing it",
+        "note": "a source is one compilation of many scenes from the title, or, when there is none, several separate scenes of that same title. Never people reacting to it, talking about it or editing it",
         "require_any_words": [
           "compilation",
           "scenes",
@@ -140,7 +140,25 @@
             "holiday"
           ]
         },
-        "results_per_search": 20
+        "results_per_search": 20,
+        "scenes_fallback": true,
+        "min_scenes": 4,
+        "max_scenes": 8,
+        "min_scene_seconds": 40,
+        "max_scene_seconds": 600,
+        "scene_reject_words": [
+          "song",
+          "music video",
+          "soundtrack",
+          "lyrics",
+          "trailer",
+          "teaser",
+          "promo",
+          "audition",
+          "cast",
+          "recap",
+          "parody"
+        ]
       },
       "story": {
         "shots": 8,

@@ -236,3 +236,44 @@ def story_queries(work: Work) -> List[str]:
         f"{work.title} {work.word} emotional scenes compilation",
         f"{work.title} {work.word} best emotional moments",
     ]
+
+
+def scene_queries(work: Work) -> List[str]:
+    """YouTube searches for single emotional scenes of one title."""
+    return [
+        f"{work.title} {work.word} death scene",
+        f"{work.title} {work.word} goodbye scene",
+        f"{work.title} {work.word} emotional crying scene",
+        f"{work.title} {work.word} funeral scene",
+    ]
+
+
+_EPISODE = [re.compile(r"\bs(\d{1,2})\s*[ex:.]\s*(\d{1,2})\b", re.I), re.compile(r"\b(\d{1,2})x(\d{2})\b"),
+            re.compile(r"season\s*(\d{1,2})\D{0,12}?(?:episode|ep\.?)\s*(\d{1,2})", re.I)]
+# Where a scene without an episode number sits in the story: before the loss, the loss, the goodbye, the mourning.
+_STAGES = [("mourning", r"\b(?:funeral|grief|grieves|grieving|crying|cries|mourns?|remembers?|without)\b"),
+           ("goodbye", r"\b(?:goodbye|goodbyes|farewell|last words)\b"), ("loss", r"\b(?:death|dies|died|dying|killed)\b")]
+
+
+def episode_of(title: str) -> Optional[tuple]:
+    for pattern in _EPISODE:
+        match = pattern.search(title or "")
+        if match:
+            return int(match.group(1)), int(match.group(2))
+    return None
+
+
+def scene_order(titles: List[str]) -> List[int]:
+    """The order to show scenes in, as indexes into `titles`. Episode numbers give the real story order when every
+    scene has one. Otherwise: scenes before the loss, then the loss, the goodbye and the mourning."""
+    episodes = [episode_of(t) for t in titles]
+    if titles and all(episodes):
+        return sorted(range(len(titles)), key=lambda i: episodes[i])
+
+    def stage(title: str) -> int:
+        for rank, (name, pattern) in zip((3, 2, 1), _STAGES):
+            if re.search(pattern, title or "", re.I):
+                return rank
+        return 0
+
+    return sorted(range(len(titles)), key=lambda i: stage(titles[i]))

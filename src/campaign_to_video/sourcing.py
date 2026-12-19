@@ -601,6 +601,20 @@ def search_all(queries: List[str], providers: Optional[List[str]] = None, per_qu
 # ---------------------------------------------------------------- finding and downloading
 
 
+def drop_copies(items: List[Found]) -> List[Found]:
+    """Leave out re-uploads of a scene: nearly the same length and mostly the same title words."""
+    kept: List[Found] = []
+    for item in items:
+        words = set(_words(item.title))
+        if any(
+            item.duration and abs(item.duration - other.duration) <= 2 and len(words & set(_words(other.title))) >= 0.6 * max(len(words), 1)
+            for other in kept
+        ):
+            continue
+        kept.append(item)
+    return kept
+
+
 def find_footage(
     spec: CampaignSpec,
     folder: Path,
@@ -646,9 +660,11 @@ def find_footage(
         queries = queries or make_queries(spec)
     log.info("looking for footage: %s", "; ".join(queries))
     pool = (searcher or search_all)(queries, providers, per_query)
-    ranked = rank(pool, used, float(rules.get("min_source_seconds") or MONTAGE_MIN_SECONDS) if montage else max(spec.min_len or 0.0, MIN_SECONDS), montage, english, real, list(rules.get("reject_words") or []), list(rules.get("require_any_words") or []), list(rules.get("require_mood_words") or []))
+    ranked = rank(pool, used, float(rules.get("min_source_seconds") or MONTAGE_MIN_SECONDS) if montage else float(rules.get("min_scene_seconds") or max(spec.min_len or 0.0, MIN_SECONDS)), montage, english, real, list(rules.get("reject_words") or []), list(rules.get("require_any_words") or []), list(rules.get("require_mood_words") or []))
     if work:
         ranked = [r for r in ranked if stories.title_matches(r.title, work.title)]  # every shot must come from this one title
+    if not montage and rules.get("max_scene_seconds"):
+        ranked = drop_copies([r for r in ranked if not r.duration or r.duration <= float(rules["max_scene_seconds"])])
     if not ranked:
         raise SourcingError("the search found no usable footage; give a search with --queries or supply clips")
     folder.mkdir(parents=True, exist_ok=True)

@@ -466,24 +466,33 @@ class StorySourceTests(unittest.TestCase):
         notes = []
         with mock.patch.object(auto.stories, "discover_works", return_value=works), mock.patch.object(sourcing, "find_footage", find), contextlib.redirect_stdout(io.StringIO()), \
                 self.assertLogs("campaign_to_video", level="WARNING"):
-            clip, story, record = auto._story_source(self.args, spec(), self.rules, self.folder, None, notes)
+            clips, story, records = auto._story_source(self.args, spec(), self.rules, self.folder, None, notes)
         self.assertEqual(calls, ["Alpha", "Beta"])
         self.assertEqual((story["work"], story["kind"], story["source_matches_work"]), ("Beta", "film", True))
-        self.assertEqual(clip.path.name, "Beta.mp4")
+        self.assertEqual([c.path.name for c in clips], ["Beta.mp4"])
         self.assertEqual(auto.stories.load_used(self.args.cache, spec().campaign_id), {"beta"})  # not used again next time
 
     @unittest.skipUnless(HAS_FFMPEG, "ffmpeg is not installed")
     def test_the_rules_are_passed_to_the_search_and_a_subtitle_check_is_attached(self):
         seen = {}
 
+        calls = []
+
         def find(s, folder, count, **kwargs):
-            seen.update(kwargs)
+            calls.append((count, kwargs))
+            if not seen:
+                seen.update(kwargs)
             raise sourcing.SourcingError("nothing")
 
         with mock.patch.object(auto.stories, "discover_works", return_value=[stories_work("Alpha")]), mock.patch.object(sourcing, "find_footage", find), \
                 contextlib.redirect_stdout(io.StringIO()), self.assertLogs("campaign_to_video", level="WARNING"):
             self.assertIsNone(auto._story_source(self.args, spec(), self.rules, self.folder, None, []))
         self.assertTrue(seen["montage"])
+        count, scene = calls[1]  # the second way: separate scenes of the same title
+        self.assertEqual((count, scene["montage"], scene["rules"]["require_any_words"]), (8, False, []))
+        self.assertIn("music video", scene["rules"]["reject_words"])
+        self.assertEqual(scene["queries"], auto.stories.scene_queries(stories_work("Alpha")))
+        self.assertEqual(scene["rules"]["min_height"], 1080)
         self.assertEqual(seen["rules"]["min_height"], 1080)
         self.assertEqual(seen["work"].title, "Alpha")
         self.assertIsNotNone(seen["verifier"])
@@ -527,6 +536,97 @@ class StorySourceTests(unittest.TestCase):
             verify(Path("v.mp4"))
         self.assertEqual(len(notes), 1)  # "could not run" is noted once
         self.assertIsNone(auto._picture_verifier(self.tmp, [], {}))
+
+
+@unittest.skipUnless(HAS_FFMPEG, "ffmpeg is not installed")
+class SceneSourceTests(unittest.TestCase):
+    """When no compilation of a title passes the rules, the story is cut from separate scenes of it."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.args = mock.Mock(cache=self.tmp / "cache", max_mb=300, find_per_query=3)
+        self.rules = auto.guidelines.resolve(spec(), "sound_edit", True)
+        self.folder = self.tmp / "footage"
+
+    def run_source(self, titles, works=("Alpha",)):
+        def find(s, folder, count, **kwargs):
+            if kwargs["montage"]:
+                raise sourcing.SourcingError("no compilation")
+            folder.mkdir(parents=True, exist_ok=True)
+            records = []
+            for i, title in enumerate(titles[kwargs["work"].title]):
+                name = f"{kwargs['work'].title}{i}.mp4"
+                subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=50", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(folder / name)], check=True)
+                records.append({"id": name, "file": name, "title": title, "url": f"https://youtu.be/{i}", "provider": "youtube"})
+            return records
+
+        with mock.patch.object(auto.stories, "discover_works", return_value=[stories_work(w, "TV series") for w in works]), mock.patch.object(sourcing, "find_footage", find), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertLogs("campaign_to_video", level="WARNING"):
+            return auto._story_source(self.args, spec(), self.rules, self.folder, None, [])
+
+    def test_scenes_of_one_title_are_returned_in_episode_order(self):
+        clips, story, records = self.run_source({"Alpha": ["Alpha goodbye 3x01", "Alpha death 1x05", "Alpha crying 2x02", "Alpha scene 1x01"]})
+        self.assertEqual(story["mode"], "scenes")
+        self.assertEqual([r["title"] for r in records], ["Alpha scene 1x01", "Alpha death 1x05", "Alpha crying 2x02", "Alpha goodbye 3x01"])
+        self.assertEqual([c.path.name for c in clips], [r["file"] for r in records])
+        self.assertTrue(story["source_matches_work"])
+        self.assertEqual(len(story["sources"]), 4)
+
+    def test_too_few_scenes_moves_on_to_the_next_title(self):
+        clips, story, _records = self.run_source({"Alpha": ["Alpha scene"] * 3, "Beta": ["Beta scene"] * 4}, works=("Alpha", "Beta"))
+        self.assertEqual((story["work"], len(clips)), ("Beta", 4))
+
+
+class SceneOrderTests(unittest.TestCase):
+    def test_episode_numbers_in_their_usual_forms(self):
+        order = auto.stories.episode_of
+        self.assertEqual(order("Show S02E05 death"), (2, 5))
+        self.assertEqual(order("Show 3x14 goodbye"), (3, 14))
+        self.assertEqual(order("Show Season 4 Episode 9"), (4, 9))
+        self.assertIsNone(order("Show goodbye scene 1080p 1920x1080"))
+
+    def test_without_episode_numbers_the_stage_of_the_story_decides(self):
+        titles = ["Show funeral scene", "Show a happy day", "Show says goodbye", "Show Bob dies"]
+        self.assertEqual([titles[i] for i in auto.stories.scene_order(titles)], ["Show a happy day", "Show Bob dies", "Show says goodbye", "Show funeral scene"])
+
+    def test_episode_numbers_are_used_only_when_every_scene_has_one(self):
+        titles = ["Show funeral 1x01", "Show dies"]
+        self.assertEqual(auto.stories.scene_order(titles), [1, 0])
+
+    def test_reuploads_of_one_scene_are_dropped(self):
+        def f(vid, title, duration):
+            return Found("youtube", vid, "u", title, "c", duration, 1)
+
+        kept = sourcing.drop_copies([f("a", "Show Bob death scene", 120), f("b", "Show - Bob's death scene HD", 121), f("c", "Show Amy death scene", 180), f("d", "Show funeral", 120)])
+        self.assertEqual([k.id for k in kept], ["a", "c", "d"])
+
+
+class SharedShotTests(unittest.TestCase):
+    def test_shots_are_shared_evenly_between_scenes(self):
+        self.assertEqual(montage.shots_per_scene(4, 8), [2, 2, 2, 2])
+        self.assertEqual(montage.shots_per_scene(5, 8), [1, 1, 2, 2, 2])
+        self.assertEqual(montage.shots_per_scene(8, 8), [1] * 8)
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg is not installed")
+    def test_one_clip_is_cut_from_several_files_in_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            files = []
+            for i, colour in enumerate(("red", "green", "blue", "white")):
+                size = "320x180" if i != 2 else "480x270"
+                path = tmp / f"{colour}.mp4"
+                subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"color=c={colour}:size={size}:rate=10:duration=40", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)], check=True)
+                files.append(path)
+            out, picks = montage.make_story_from_scenes(files, tmp / "story.mp4", 8.0, 8, cutter=lambda p: [])
+            self.assertEqual([p.src.stem for p in picks], ["red", "red", "green", "green", "blue", "blue", "white", "white"])
+            info = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height:format=duration", "-select_streams", "v", "-of", "json", str(out)], capture_output=True, text=True).stdout)
+            self.assertEqual((info["streams"][0]["width"], info["streams"][0]["height"]), (320, 180))
+            self.assertAlmostEqual(float(info["format"]["duration"]), 8.0, delta=0.5)
+
+    def test_no_scenes_is_an_error(self):
+        with self.assertRaises(montage.MontageError):
+            montage.make_story_from_scenes([], Path("o.mp4"), 8.0)
 
 
 def stories_work(title, kind="film"):

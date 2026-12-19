@@ -228,15 +228,18 @@ def _picture_verifier(cache: Path, notes: List[str], rules: Dict[str, Any]) -> A
 
 def _story_source(
     args: Any, spec: CampaignSpec, rules: Any, folder: Path, llm: Any, notes: List[str], max_titles: int = 10
-) -> Optional[Tuple[pick.Clip, Dict[str, Any], Dict[str, Any]]]:
-    """One movie or TV series, and a long compilation of it. The plan's rules decide what is acceptable.
-    Returns (clip, story plan, source record), or None when no title gave a usable source."""
+) -> Optional[Tuple[List[pick.Clip], Dict[str, Any], List[Dict[str, Any]]]]:
+    """One movie or TV series and its footage: a long compilation, or else several separate scenes of it.
+    The plan's rules decide what is acceptable. Returns (clips in story order, story plan, source records),
+    or None when no title gave a usable source."""
     used_titles = stories.load_used(args.cache, spec.campaign_id)
-    known = set()
-    try:
-        known = {str(r.get("id")) for r in json.loads((folder / "sources.json").read_text(encoding="utf-8"))}
-    except (OSError, json.JSONDecodeError):
-        pass
+
+    def known_ids() -> set:
+        try:
+            return {str(r.get("id")) for r in json.loads((folder / "sources.json").read_text(encoding="utf-8"))}
+        except (OSError, json.JSONDecodeError):
+            return set()
+
     print("      choosing one movie or TV series for the story", flush=True)
     works = stories.discover_works(spec, sourcing.matching_themes(spec), used_titles, cache=args.cache)
     if not works:
@@ -244,27 +247,56 @@ def _story_source(
         return None
     verifier = _picture_verifier(args.cache, notes, rules.source)
     max_bytes = min(args.max_mb, sourcing.DEFAULT_MAX_BYTES // (1024 * 1024)) * 1024 * 1024
-    for work in works[:max_titles]:
-        print(f"      trying {work.kind}: {work.title}", flush=True)
+    per_query = max(args.find_per_query, int(rules.source.get("results_per_search") or 0))
+    min_scenes, max_scenes = int(rules.source.get("min_scenes") or 4), int(rules.source.get("max_scenes") or 8)
+
+    def clips_of(records: List[Dict[str, Any]]) -> List[pick.Clip]:
+        by_name = {c.path.name: c for c in pick.scan_clips(folder)}
+        return [by_name[r["file"]] for r in records if r.get("file") in by_name]
+
+    def attempt(work: Any, scenes: bool) -> Optional[Tuple[List[pick.Clip], List[Dict[str, Any]]]]:
+        source_rules = dict(rules.source)
+        extra: Dict[str, Any] = {"montage": True}
+        count = 1
+        if scenes:
+            source_rules["require_any_words"] = []  # a single scene does not call itself a compilation
+            source_rules["reject_words"] = list(source_rules.get("reject_words") or []) + list(source_rules.get("scene_reject_words") or [])
+            extra = {"montage": False, "queries": stories.scene_queries(work), "providers": ["youtube", "studios"]}
+            count = max_scenes
         try:
             records = sourcing.find_footage(
-                spec, folder, 1, llm=llm, used=known, montage=True, rules=rules.source, work=work, verifier=verifier,
-                max_bytes=max_bytes, per_query=max(args.find_per_query, int(rules.source.get("results_per_search") or 0)),
+                spec, folder, count, llm=llm, used=known_ids(), rules=source_rules, work=work, verifier=verifier,
+                max_bytes=max_bytes, per_query=per_query, **extra,
             )
         except sourcing.SourcingError as exc:
             log.warning("%s: %s", work.title, exc)
-            continue
-        record = records[0]
-        clip = next((c for c in pick.scan_clips(folder) if c.path.name == record["file"]), None)
-        if clip is None:
-            continue
-        stories.save_used(args.cache, spec.campaign_id, used_titles | {work.title.lower()})
-        story = {
-            "work": work.title, "kind": work.kind, "source_title": record.get("title"), "source_url": record.get("url"),
-            "source_matches_work": stories.title_matches(str(record.get("title") or ""), work.title),
-            "source_height": record.get("height") or None,
-        }
-        return clip, story, record
+            return None
+        clips = clips_of(records)
+        if len(clips) < (min_scenes if scenes else 1):
+            log.warning("%s: only %d usable scene(s), and a story needs %d", work.title, len(clips), min_scenes)
+            return None
+        return clips, records
+
+    modes = [False, True] if rules.source.get("scenes_fallback") else [False]
+    for scenes in modes:  # every title is tried for a compilation before any is built from separate scenes
+        for work in works[:max_titles]:
+            print(f"      trying {work.kind}: {work.title}" + (" (separate scenes)" if scenes else ""), flush=True)
+            got = attempt(work, scenes)
+            if got is None:
+                continue
+            clips, records = got
+            if scenes:
+                order = stories.scene_order([str(r.get("title") or "") for r in records])
+                clips, records = [clips[k] for k in order], [records[k] for k in order]
+            stories.save_used(args.cache, spec.campaign_id, used_titles | {work.title.lower()})
+            story = {
+                "work": work.title, "kind": work.kind, "mode": "scenes" if scenes else "compilation",
+                "source_title": records[0].get("title"), "source_url": records[0].get("url"),
+                "sources": [{"title": r.get("title"), "url": r.get("url")} for r in records],
+                "source_matches_work": all(stories.title_matches(str(r.get("title") or ""), work.title) for r in records),
+                "source_height": records[0].get("height") or None,
+            }
+            return clips, story, records
     return None
 
 
@@ -295,8 +327,9 @@ def run_montage(args: Any, spec: CampaignSpec, raw: Dict[str, Any], url: str, ll
         print("Put one long video of a single title in this folder, or pass --queries:")
         print(f"  {folder}")
         return EXIT_NO_FOOTAGE
-    clip, story, record = found
-    print(f"      {story['kind']}: {story['work']} - {clip.path.name} ({clip.duration:.0f}s)", flush=True)
+    clips, story, records = found
+    clip, record = clips[0], records[0]
+    print(f"      {story['kind']}: {story['work']} - {len(clips)} {story['mode']} file(s), {sum(c.duration for c in clips):.0f}s", flush=True)
 
     _step(4, total, "Cutting the story and building the video")
     made: List[Made] = []
@@ -314,10 +347,13 @@ def run_montage(args: Any, spec: CampaignSpec, raw: Dict[str, Any], url: str, ll
             log.warning("the video will be silent: %s", exc)
     print(f"      {shots} shots in time order from {story['work']}", flush=True)
     try:
-        storyclip, picks = montage.make_story_clip(clip.path, work / "story.mp4", length, shots, audio=song, crf=int(rules.quality.get("crf", 17)))
+        if story["mode"] == "scenes":
+            storyclip, picks = montage.make_story_from_scenes([c.path for c in clips], work / "story.mp4", length, shots, audio=song, crf=int(rules.quality.get("crf", 17)))
+        else:
+            storyclip, picks = montage.make_story_clip(clip.path, work / "story.mp4", length, shots, audio=song, crf=int(rules.quality.get("crf", 17)))
     except montage.MontageError as exc:
         log.warning("no montage from %s: %s", clip.path.name, exc)
-        pick.save_used(args.cache, spec.campaign_id, pick.load_used(args.cache, spec.campaign_id) | {clip.key})
+        pick.save_used(args.cache, spec.campaign_id, pick.load_used(args.cache, spec.campaign_id) | {c.key for c in clips})
         return _finish(args, made, started)
     arc = rules.story.get("arc") or []
     # the first shot opens the arc and the last closes it
@@ -339,13 +375,16 @@ def run_montage(args: Any, spec: CampaignSpec, raw: Dict[str, Any], url: str, ll
     build_args += _passthrough(args)
     code = cli.make_video(parser.parse_args(build_args), preloaded=(raw, spec))
     used = pick.load_used(args.cache, spec.campaign_id)
-    used.add(clip.key)
+    used.update(c.key for c in clips)
     pick.save_used(args.cache, spec.campaign_id, used)
     if not (work / "video.mp4").is_file():
         log.warning("no video came from %s (exit code %s)", clip.path.name, code)
         return _finish(args, made, started)
     how = [f"a story of {len(picks)} shots in time order, all from one {story['kind']}: {story['work']}"]
     how += [f"  shot {b['shot']}: {b['role']}" for b in story["beats"]]
+    if story["mode"] == "scenes":
+        how.append("cut from several separate scenes, ordered by episode number or by what their titles say; check that the order tells the story")
+        how += [f"  scene: {r['title']} - {r['url']}" for r in story["sources"]]
     how += lyric.notes if lyric else ["no lyric captions were made; add them by hand if the brief wants lyrics"]
     how.append(
         "the song's audio is in the file, cut at the end of a sung line. In the posting app pick the official sound and set the original sound to zero, so only one song plays"
