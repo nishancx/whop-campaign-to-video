@@ -229,6 +229,16 @@ def save_used(cache: Path, campaign_id: str, titles: set) -> None:
     path.write_text(json.dumps(sorted(titles), indent=2), encoding="utf-8")
 
 
+def parse_titles(text: str, used: Optional[set] = None) -> List[Work]:
+    """Titles given as "Name|film;Name|TV series", leaving out ones used before."""
+    works = []
+    for item in (text or "").split(";"):
+        name, _, kind = item.partition("|")
+        if name.strip() and name.strip().lower() not in (used or set()):
+            works.append(Work(name.strip(), "film" if kind.strip().lower() == "film" else "TV series"))
+    return works
+
+
 def story_queries(work: Work) -> List[str]:
     """YouTube searches for a compilation of one title's emotional scenes."""
     return [

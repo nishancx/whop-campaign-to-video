@@ -255,7 +255,8 @@ def _story_source(
             return set()
 
     print("      choosing one movie or TV series for the story", flush=True)
-    works = stories.discover_works(spec, sourcing.matching_themes(spec), used_titles, cache=args.cache)
+    named = stories.parse_titles(getattr(args, "titles", None) if isinstance(getattr(args, "titles", None), str) else "", used_titles)
+    works = named or stories.discover_works(spec, sourcing.matching_themes(spec), used_titles, cache=args.cache)
     if not works:
         log.warning("no film or TV titles could be found for this brief")
         return None
