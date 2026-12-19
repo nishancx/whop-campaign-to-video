@@ -104,4 +104,4 @@ python3 -m unittest discover -s tests -v
 
 First sign in once: run `claude` and use `/login`.
 
-Limits: commands run inside Claude Code's sandbox (no sandbox, no run), writes stay in `~/campaign-runs/<time>/` (outside this project), only the listed network hosts are reachable (`--allow-host` adds one), your settings and connectors are not loaded, and `--budget` (default $10) and `--minutes` (default 60) cap a run. Claude is told never to post, join, accept terms, sign up, log in, or get around DRM. A campaign that needs a login for its brief still needs a page you saved.
+Limits: commands run inside Claude Code's sandbox (no sandbox, no run), writes stay in `~/campaign-runs/<time>/` (outside this project), only the listed network hosts are reachable (`--allow-host` adds one), your settings and connectors are not loaded, and `--budget` (default $2 of usage, on the Sonnet model) and `--minutes` (default 60) cap a run. Claude is told never to post, join, accept terms, sign up, log in, or get around DRM. A campaign that needs a login for its brief still needs a page you saved.

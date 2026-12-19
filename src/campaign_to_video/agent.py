@@ -31,6 +31,8 @@ log = logging.getLogger("campaign_to_video.agent")
 REPO = Path(__file__).resolve().parents[2]
 # Work folders live outside this project: the sandbox lets a run write anywhere under the project once it may read it,
 # and the project holds programs (the launcher, the Python environments) that you run outside the sandbox.
+DEFAULT_BUDGET = 2.0  # dollars of usage for one whole run
+DEFAULT_MODEL = "sonnet"
 RUNS = Path.home() / "campaign-runs"
 
 # Hosts a run may reach. Anything else is refused. Add your own with --allow-host.
@@ -253,9 +255,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(prog="campaign-agent", description="Claude plans, builds and checks videos for any campaign.")
     p.add_argument("campaign", help="campaign link, or a page you saved while logged in")
     p.add_argument("--run-dir", type=Path, help="work folder, outside this project (default: ~/campaign-runs/<time>)")
-    p.add_argument("--budget", type=float, default=10.0, help="most to spend in one run, in dollars of Claude usage")
+    p.add_argument("--budget", type=float, default=DEFAULT_BUDGET, help="most to spend in one run, in dollars of Claude usage")
     p.add_argument("--minutes", type=float, default=60.0, help="time limit for the whole run")
-    p.add_argument("--model", default="", help="Claude model (default: your Claude Code default)")
+    p.add_argument("--model", default=DEFAULT_MODEL, help="Claude model (default: %(default)s, to keep usage low)")
     p.add_argument("--allow-host", action="append", default=[], help="one more network host the run may reach (repeatable)")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")

@@ -138,6 +138,10 @@ class ReplyTests(Base):
         with self.assertRaises(agent.AgentError):
             agent.prepare("file:///etc/passwd", self.tmp / "r")
 
+    def test_a_run_is_cheap_unless_you_ask_for_more(self):
+        self.assertLessEqual(agent.DEFAULT_BUDGET, 2.0)
+        self.assertEqual(agent.DEFAULT_MODEL, "sonnet")
+
     def test_without_claude_installed(self):
         with mock.patch.object(agent.shutil, "which", return_value=None), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(agent.main(["https://x"]), 2)
