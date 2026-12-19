@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -247,15 +248,21 @@ def _picture_verifier(cache: Path, notes: List[str], rules: Dict[str, Any]) -> A
 
 
 def _stream_check(cache: Path, rules: Dict[str, Any]) -> Any:
-    """A check before downloading: look at frames from the stream for what the rules refuse. None if nothing to check."""
+    """A check before downloading: fetch a few short pieces and look for what the rules refuse.
+    None if nothing to check. It always says when it could not look, so a silent gap is never taken as clean."""
     marks, subtitles = bool(rules.get("no_watermarks")), bool(rules.get("no_burned_subtitles"))
     if not (marks or subtitles):
         return None
     from . import ocr
 
     def check(item: Any) -> Optional[str]:
-        address = sourcing.stream_address(item)
-        return ocr.check_stream(address, item.duration, marks, subtitles, cache) if address else None
+        with tempfile.TemporaryDirectory(prefix="campaign-pieces-") as tmp:
+            looked, why = ocr.check_samples(sourcing.download_samples(item, Path(tmp)), marks, subtitles, cache)
+        if not looked:
+            log.warning("%s: not checked before download; it is checked after", item.title[:50] or item.id)
+        elif not why:
+            log.info("%s: samples look clean, downloading", item.title[:50] or item.id)
+        return why
 
     return check
 

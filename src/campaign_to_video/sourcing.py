@@ -745,19 +745,30 @@ def picture_grade(width: int, height: int) -> int:
     return max(int(height or 0), int(width or 0) * 9 // 16)
 
 
-def stream_address(item: Found, runner: Optional[Runner] = None) -> str:
-    """The address of the picture stream, to look at frames without downloading. "" if there is none."""
+SAMPLE_SECONDS = 15
+SAMPLE_AT = (0.15, 0.4, 0.6, 0.8)  # where in the video the pieces are taken
+
+
+def download_samples(item: Found, folder: Path, runner: Optional[Runner] = None) -> List[Path]:
+    """Fetch a few short pieces of a video (not the whole file). yt-dlp does the fetching, so the same
+    access, including your login when allowed, applies as for a full download. [] if it cannot be done."""
     base = download._ytdlp_command()
     cand = download.classify(item.url, allow_any_host=(item.provider == "web"))
-    if not base or cand.kind not in ("youtube", "ytdlp"):
-        return ""
-    cmd = base + ["-f", "bv*[height<=1080]/b[height<=1080]", "-g", "--no-warnings", "--socket-timeout", "20", "--geo-bypass-country", "US", item.url]
+    if not base or cand.kind not in ("youtube", "ytdlp") or item.duration < SAMPLE_SECONDS * len(SAMPLE_AT) * 2:
+        return []
+    sections: List[str] = []
+    for share in SAMPLE_AT:
+        start = int(item.duration * share)
+        sections += ["--download-sections", f"*{start}-{start + SAMPLE_SECONDS}"]
+    cmd = base + sections + [
+        "--no-playlist", "--no-warnings", "--socket-timeout", "20", "--geo-bypass-country", "US",
+        "-f", "bv*[height<=1080]/b[height<=1080]", "-o", str(folder / "piece-%(section_start)s.%(ext)s"), item.url,
+    ]
     try:
-        lines = (runner or _run)(cmd).strip().splitlines()
+        (runner or _run)(cmd)
     except SourcingError as exc:
-        log.debug("no stream address for %s: %s", item.url, exc)
-        return ""
-    return lines[0] if lines and lines[0].startswith("https://") else ""
+        log.warning("could not fetch samples of %s: %s", item.title[:50] or item.id, str(exc)[-160:])
+    return sorted(p for p in folder.glob("piece-*") if p.suffix.lower() in download.VIDEO_EXTS)
 
 
 def inspect(item: Found, runner: Optional[Runner] = None) -> Found:

@@ -206,29 +206,34 @@ def fixed_mark(video: Path, frames: Optional[List["Image.Image"]] = None) -> Tup
 # ---------------------------------------------------------------- checking before downloading
 
 
-def check_stream(address: str, duration: float, marks: bool = True, subtitles: bool = True, cache: Path = Path("cache")) -> Optional[str]:
-    """Look at frames taken straight from a video's stream, so a bad source is refused before the whole file
-    is downloaded. Returns why to refuse it, or None when it looks clean or could not be checked."""
-    if not address or duration <= 0:
-        return None
-    if marks:
-        try:
-            frames = mark_frames(address, duration=duration)  # type: ignore[arg-type]
-        except (OcrError, OSError) as exc:
-            log.debug("cannot sample the stream: %s", exc)
-            return None
-        if len(frames) >= MARK_FRAMES * 3 // 4:
-            found, detail = fixed_mark(Path("stream"), frames)
+def check_samples(samples: List[Path], marks: bool = True, subtitles: bool = True, cache: Path = Path("cache")) -> Tuple[bool, Optional[str]]:
+    """Look at a few short pieces of a video, taken before the whole file is downloaded.
+
+    Returns (looked, why to refuse). `looked` is False when too few frames could be read to judge."""
+    with tempfile.TemporaryDirectory(prefix="campaign-pieces-") as tmp:
+        frames: List[Path] = []
+        per_piece = max(MARK_FRAMES // max(len(samples), 1), MARK_GROUP)
+        for i, piece in enumerate(samples):
+            folder = Path(tmp) / str(i)
+            folder.mkdir()
+            try:
+                frames += sample_frames(piece, folder, per_piece)
+            except (OcrError, OSError) as exc:
+                log.debug("cannot read a sample: %s", exc)
+        if len(frames) < MARK_FRAMES // 2:
+            return False, None
+        if marks:
+            from PIL import Image
+
+            small = []
+            for path in frames:
+                with Image.open(path) as img:
+                    small.append(img.convert("L").resize(MARK_SIZE))
+            found, detail = fixed_mark(Path("samples"), small)
             if found:
-                return f"it has a watermark: {detail}"
-    if subtitles:
-        try:
-            with tempfile.TemporaryDirectory(prefix="campaign-stream-") as tmp:
-                images = sample_frames(address, Path(tmp), SAMPLES, duration)  # type: ignore[arg-type]
-                if len(images) >= SAMPLES // 2:
-                    found_subs, detail = burned_subtitles(Path("stream"), frames=images, cache=cache)
-                    if found_subs:
-                        return f"subtitles are burned into the picture ({detail})"
-        except (OcrError, OSError) as exc:
-            log.debug("cannot read text from the stream: %s", exc)
-    return None
+                return True, f"it has a watermark: {detail}"
+        if subtitles:
+            found_subs, detail = burned_subtitles(Path("samples"), frames=frames[:: max(len(frames) // SAMPLES, 1)], cache=cache)
+            if found_subs:
+                return True, f"subtitles are burned into the picture ({detail})"
+    return True, None

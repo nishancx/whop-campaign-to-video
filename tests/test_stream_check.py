@@ -21,55 +21,60 @@ def found(vid="a"):
     return Found("youtube", vid, f"https://www.youtube.com/watch?v={vid}", "Show sad scenes compilation", "c", 600.0, 1000)
 
 
-class CheckStreamTests(unittest.TestCase):
-    def frames(self, n):
-        return [object()] * n
-
-    def test_a_mark_in_the_stream_refuses_the_video_before_download(self):
-        with mock.patch.object(ocr, "mark_frames", return_value=self.frames(36)), mock.patch.object(ocr, "fixed_mark", return_value=(True, "bottom-right")):
-            self.assertIn("watermark", ocr.check_stream("https://x", 600, subtitles=False))
-
-    def test_subtitles_in_the_stream_refuse_it(self):
-        with mock.patch.object(ocr, "sample_frames", return_value=[Path("f")] * 10), mock.patch.object(ocr, "burned_subtitles", return_value=(True, "4 of 10")):
-            self.assertIn("subtitles", ocr.check_stream("https://x", 600, marks=False))
-
-    def test_a_stream_that_cannot_be_sampled_is_left_to_the_check_after_download(self):
-        with mock.patch.object(ocr, "mark_frames", return_value=self.frames(5)), mock.patch.object(ocr, "sample_frames", return_value=[]):
-            self.assertIsNone(ocr.check_stream("https://x", 600))  # too few frames to judge
-        with mock.patch.object(ocr, "mark_frames", side_effect=ocr.OcrError("no")), mock.patch.object(ocr, "sample_frames", side_effect=OSError("no")):
-            self.assertIsNone(ocr.check_stream("https://x", 600))
-        self.assertIsNone(ocr.check_stream("", 600))
-        self.assertIsNone(ocr.check_stream("https://x", 0))
+class SampleCheckTests(unittest.TestCase):
+    def test_too_few_frames_is_reported_as_not_looked(self):
+        self.assertEqual(ocr.check_samples([]), (False, None))
+        with mock.patch.object(ocr, "sample_frames", return_value=[]):
+            self.assertEqual(ocr.check_samples([Path("a.mp4")]), (False, None))
 
     @unittest.skipUnless(HAS_FFMPEG, "ffmpeg is not installed")
-    def test_frames_are_taken_from_an_address_not_a_whole_download(self):
+    def test_a_logo_in_the_pieces_refuses_the_video(self):
         with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "v.mp4"
-            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src)], check=True)
-            (Path(tmp) / "out").mkdir()
-            frames = ocr.sample_frames(str(src), Path(tmp) / "out", 12, 30.0)
-            self.assertEqual(len(frames), 12)
+            pieces = []
+            for i in range(4):
+                path = Path(tmp) / f"piece-{i}.mp4"
+                logo = ",".join(f"drawbox=x={540 + k * 10}:y=320:w=6:h=26:c=white:t=fill" for k in range(8))
+                subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"mandelbrot=size=640x360:rate=10:start_scale={3 / (i + 1)}",
+                                "-t", "15", "-vf", f"{logo}", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)], check=True)
+                pieces.append(path)
+            looked, why = ocr.check_samples(pieces, subtitles=False)
+        self.assertTrue(looked)
+        self.assertIn("watermark", why or "")
 
 
-class StreamAddressTests(unittest.TestCase):
-    def test_the_address_comes_from_yt_dlp(self):
+class SampleDownloadTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def test_only_short_sections_are_asked_for(self):
         seen = []
 
         def runner(cmd):
             seen.append(cmd)
-            return "https://rr.googlevideo.com/videoplayback?x=1\n"
+            (self.tmp / "piece-90.mp4").write_bytes(b"x")
+            return ""
 
         with mock.patch.object(download, "_ytdlp_command", return_value=["yt-dlp"]):
-            self.assertTrue(sourcing.stream_address(found(), runner).startswith("https://rr."))
-        self.assertIn("-g", seen[0])
+            pieces = sourcing.download_samples(found(), self.tmp, runner)
+        self.assertEqual([p.name for p in pieces], ["piece-90.mp4"])
+        self.assertEqual(seen[0].count("--download-sections"), 4)
+        self.assertIn("*90-105", seen[0])
+        self.assertEqual(seen[0][-1], found().url)
 
-    def test_no_address_on_failure_or_odd_output(self):
+    def test_a_refusal_gives_no_pieces_and_says_so(self):
         def broken(cmd):
             raise sourcing.SourcingError("blocked")
 
+        with mock.patch.object(download, "_ytdlp_command", return_value=["yt-dlp"]), self.assertLogs("campaign_to_video.sourcing", level="WARNING"):
+            self.assertEqual(sourcing.download_samples(found(), self.tmp, broken), [])
+
+    def test_a_short_video_is_just_downloaded(self):
+        item = found()
+        item.duration = 60.0
         with mock.patch.object(download, "_ytdlp_command", return_value=["yt-dlp"]):
-            self.assertEqual(sourcing.stream_address(found(), broken), "")
-            self.assertEqual(sourcing.stream_address(found(), lambda c: "file:///etc/passwd"), "")
+            self.assertEqual(sourcing.download_samples(item, self.tmp, lambda c: self.fail("asked")), [])
 
 
 class PrecheckTests(unittest.TestCase):
@@ -94,8 +99,9 @@ class PrecheckTests(unittest.TestCase):
     def test_the_check_exists_only_when_the_rules_refuse_something(self):
         self.assertIsNone(auto._stream_check(Path("c"), {}))
         check = auto._stream_check(Path("c"), {"no_watermarks": True})
-        with mock.patch.object(sourcing, "stream_address", return_value=""):
+        with mock.patch.object(sourcing, "download_samples", return_value=[]), self.assertLogs("campaign_to_video", level="WARNING") as logs:
             self.assertIsNone(check(found()))
+        self.assertTrue(any("not checked before download" in line for line in logs.output))
 
 
 class CampaignFootageTests(unittest.TestCase):
