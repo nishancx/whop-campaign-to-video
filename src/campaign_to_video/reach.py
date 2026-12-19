@@ -38,7 +38,7 @@ NICHE_TAGS: List[Tuple[str, List[str]]] = [
     (r"vpn|software|\bapp\b|\bai\b|tech", ["#tech", "#apps"]),
     (r"trading|finance|fintech|payments?|invest", ["#finance", "#fintech"]),
     (r"reality|tv series|tv show|prime video|netflix", ["#tvshows", "#realitytv"]),
-    (r"home|house|real estate|tiny", ["#homedesign", "#tinyhome"]),
+    (r"home (?:design|decor|tour)|house tour|real estate|tiny (?:home|house)", ["#homedesign", "#tinyhome"]),
 ]
 
 # One broad, category-level tag per niche.

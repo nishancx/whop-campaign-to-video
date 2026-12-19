@@ -119,6 +119,16 @@ class OverrideTests(unittest.TestCase):
         self.assertIsNone(build.render_frame(None, None, (1080, 1920)).getbbox())
 
 
+class ReachTagTests(unittest.TestCase):
+    def test_a_show_with_house_in_its_name_gets_no_home_design_tags(self):
+        from campaign_to_video import reach
+
+        tags = reach.build_reach_plan(CampaignSpec(name="Stream House LA Clipping", description="Clip the show"), "Stream House LA")["hashtags"]["extra"]
+        self.assertNotIn("#homedesign", tags)
+        home = reach.build_reach_plan(CampaignSpec(name="Tiny home tour clips", description="house tour"), "tiny home")["hashtags"]["extra"]
+        self.assertIn("#homedesign", home)
+
+
 class EpisodeTests(unittest.TestCase):
     def test_loudest_windows_do_not_overlap_and_come_in_time_order(self):
         loudness = [-40.0] * 600
