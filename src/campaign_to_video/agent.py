@@ -44,6 +44,8 @@ LOCAL_MODEL = "gemma4:12b-it-q4_K_M"
 LOCAL_DEFAULTED = ("count", "shots", "song_seconds", "title")
 OLLAMA = "http://127.0.0.1:11434"  # this computer only
 MAX_REPAIRS = 2
+RUN_SECONDS = 3600
+TIMED_OUT = 124
 BRIEF_CHARS = 6000
 LOG_CHARS = 2500
 
@@ -246,7 +248,11 @@ Runner = Callable[[List[str], Path], int]
 
 def _run_tool(args: List[str], log_file: Path) -> int:
     with log_file.open("w", encoding="utf-8") as handle:
-        return subprocess.run([str(REPO / "campaign-to-video")] + args, stdout=handle, stderr=subprocess.STDOUT, timeout=3600).returncode
+        try:
+            return subprocess.run([str(REPO / "campaign-to-video")] + args, stdout=handle, stderr=subprocess.STDOUT, timeout=RUN_SECONDS).returncode
+        except subprocess.TimeoutExpired:
+            handle.write(f"\nThe run was stopped after {RUN_SECONDS / 60:.0f} minutes. It is trying too many sources.\n")
+            return TIMED_OUT  # a failed run like any other, so the planner can change the plan
 
 
 class Campaign:

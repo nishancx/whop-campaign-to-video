@@ -181,6 +181,15 @@ class LocalPlannerTests(Base):
             agent.main(["https://x", "--planner", "gpt"])
 
 
+class TimeoutTests(Base):
+    def test_a_run_that_takes_too_long_is_a_failure_the_planner_can_repair(self):
+        expired = agent.subprocess.TimeoutExpired("tool", agent.RUN_SECONDS)
+        with mock.patch.object(agent.subprocess, "run", side_effect=expired):
+            code = agent._run_tool(["auto"], self.tmp / "run-1.log")
+        self.assertEqual(code, agent.TIMED_OUT)
+        self.assertIn("too many sources", (self.tmp / "run-1.log").read_text())
+
+
 class InputTests(Base):
     def test_bad_input_and_replies_are_clear(self):
         with self.assertRaises(agent.AgentError):
