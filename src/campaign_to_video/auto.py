@@ -475,6 +475,8 @@ def run_montage(args: Any, spec: CampaignSpec, raw: Dict[str, Any], url: str, ll
     build_args += _passthrough(args)
     if edited:
         build_args += ["--retention", "off"]  # the director already moves the camera and places the cuts
+        if edited.get("caption"):
+            build_args += ["--caption-line", edited["caption"]]
     code = cli.make_video(parser.parse_args(build_args), preloaded=(raw, spec))
     used = pick.load_used(args.cache, spec.campaign_id)
     used.update(c.key for c in clips)
@@ -527,6 +529,8 @@ def _finish(args: Any, made: List[Made], started: float) -> int:
         status = "QA passed" if item.qa_passed else "QA FAILED: " + ", ".join(item.failed)
         print(f"\n  video     {item.video}  ({item.seconds:.0f}s, {status})")
         print(f"  caption   {item.caption}")
+        for line in item.caption.read_text(encoding="utf-8").strip().splitlines():
+            print(f"      {line}")
         print(f"  checklist {item.checklist}")
         if item.window:
             print(f"  post at   {item.window}")

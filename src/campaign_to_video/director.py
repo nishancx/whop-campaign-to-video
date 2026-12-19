@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import re
 import shutil
 import subprocess
 import tempfile
@@ -54,6 +55,7 @@ SCHEMA = {
         "why": {"type": "string"},
         "relationship": {"type": "string"},
         "story": {"type": "string"},
+        "caption": {"type": "string"},
         "beats": {
             "type": "array",
             "items": {
@@ -69,7 +71,7 @@ SCHEMA = {
             },
         },
     },
-    "required": ["usable", "why", "relationship", "story", "beats"],
+    "required": ["usable", "why", "relationship", "story", "caption", "beats"],
 }
 
 
@@ -202,6 +204,8 @@ Rules, like a skilled human editor:
 - Open on the most arresting, emotional face or gesture you have: it must stop a viewer in the first second.
 - Prefer close faces, eyes, hands, embraces. Avoid wide dull shots, action, villains, on-screen text, and near-identical frames. Never repeat a shot.
 - Give each line 1 to 3 beats in order. Faster where the song pushes, held longer on the hardest line. End on one long quiet image.
+- Also write caption: the one line posted under the video. It fits THIS story, makes a viewer want to comment or watch again,
+  at most 90 characters, no hashtags, not a lyric, nothing flippant about death.
 - push_in toward feeling, pull_out for being left alone. Use dip_black when time passes or someone is gone, flash at most twice, otherwise cut."""
 
 
@@ -243,6 +247,12 @@ def _local(prompt: str, images: List[Path], model: str) -> Tuple[Dict[str, Any],
             return json.loads(json.loads(resp.read())["message"]["content"]), 0.0
     except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
         raise DirectorError(f"the local model gave no edit: {exc}") from exc
+
+
+def caption_line(value: Any) -> str:
+    """One clean line: no hashtags, handles or line breaks, at most 150 characters."""
+    text = re.sub(r"[#@]\w+", "", str(value or ""))
+    return " ".join(text.split()).strip(" \"'")[:150]
 
 
 def to_beats(plan: Dict[str, Any], shots: List[Shot], lines: List[Segment], length: float) -> List[Beat]:
@@ -360,6 +370,7 @@ def direct(
     beats = to_beats(plan, shots, lines, length)
     render(beats, out, audio, crf)
     result = {
+        "caption": caption_line(plan.get("caption")),
         "relationship": str(plan.get("relationship"))[:200], "story": str(plan.get("story"))[:600], "shots_seen": len(shots), "cost_usd": round(cost, 3),
         "beats": [{"start": b.start, "length": b.length, "shot": b.shot.number, "source": b.shot.title, "motion": b.motion, "tone": b.tone, "enter": b.enter} for b in beats],
     }

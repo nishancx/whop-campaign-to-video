@@ -212,6 +212,15 @@ class InputTests(Base):
         with self.assertRaises(agent.AgentError):
             agent.read_campaign(str(self.tmp / "other.html"), self.tmp / "runs")
 
+    def test_the_final_output_shows_the_caption(self):
+        video = self.tmp / "v.mp4"
+        video.with_suffix(".txt").write_text("One line.\n#tag\n")
+        result = {"status": "passed", "reason": "", "videos": [str(video)], "missing": [], "claude_usd": 0, "planner": "Claude"}
+        with mock.patch.object(agent, "read_campaign", return_value=(self.tmp, "p", {}, SPEC, [])), mock.patch.object(agent.Campaign, "execute", return_value=result), \
+                mock.patch.object(agent.shutil, "which", return_value="/c"), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(agent.main(["https://x"]), 0)
+        self.assertIn("caption to paste:\n      One line.\n      #tag", out.getvalue())
+
     def test_without_claude_installed(self):
         with mock.patch.object(agent.shutil, "which", return_value=None), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(agent.main(["https://x"]), 2)

@@ -63,6 +63,18 @@ class EditPlanTests(unittest.TestCase):
         self.assertNotIn("setpts", plain)
 
 
+class CaptionTests(unittest.TestCase):
+    def test_the_caption_is_one_clean_line(self):
+        self.assertEqual(director.caption_line(' "He kept\nthe book."  #sad @someone '), "He kept the book.")
+        self.assertEqual(len(director.caption_line("a" * 400)), 150)
+        self.assertEqual(director.caption_line(None), "")
+        self.assertIn("caption", director.SCHEMA["required"])
+
+    def test_the_pipeline_takes_the_caption_line(self):
+        args = cli._parser().parse_args(["make-video", "u", "--caption-line", "He kept the book."])
+        self.assertEqual(args.caption_line, "He kept the book.")
+
+
 class TextShotTests(unittest.TestCase):
     def box(self, text, x=0.3, w=0.3, conf=1.0):
         return {"text": text, "x": x, "y": 0.4, "w": w, "h": 0.1, "conf": conf}

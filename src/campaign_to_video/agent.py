@@ -464,6 +464,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"\nResult: {result['status']}  (planner: {result['planner']}, Claude usage ${result['claude_usd']:.3f})")
     for video in result["videos"]:
         print(f"  video    {video}")
+        text = Path(video).with_suffix(".txt")
+        if text.is_file():
+            print("  caption to paste:")
+            for line in text.read_text(encoding="utf-8").strip().splitlines():
+                print(f"      {line}")
     if result["reason"]:
         print(f"  reason   {result['reason']}")
     for item in result["missing"]:

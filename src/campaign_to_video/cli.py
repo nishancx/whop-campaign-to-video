@@ -30,6 +30,7 @@ def _parser() -> argparse.ArgumentParser:
     mv.add_argument("--guidelines", type=Path, help="house guidelines file (default: guidelines/default.json); the plan step reads it")
     mv.add_argument("--rules", type=Path, help=argparse.SUPPRESS)  # resolved rules from the one-command flow
     mv.add_argument("--story", type=Path, help=argparse.SUPPRESS)  # the story plan (one title, beats) from the one-command flow
+    mv.add_argument("--caption-line", default="", help="the first line of the post caption, instead of one made from the brief")
     mv.add_argument("--cast", default="", help="who is in the clip, from the brief's cast list; puts the name first in the title and tags the handle")
     mv.add_argument("--title", default="", help="your own on-screen title")
     mv.add_argument("--cta-index", type=int, default=0, help=argparse.SUPPRESS)  # which call to action, rotated per clip
@@ -323,6 +324,10 @@ def make_video(args: argparse.Namespace, preloaded: Optional[Tuple[Dict[str, Any
     except ValueError as exc:
         log.error("%s", exc)
         return 4
+    line = getattr(args, "caption_line", "")
+    if isinstance(line, str) and line.strip():
+        video_plan.caption_body = planner.ensure_keywords(spec, line.strip())
+        video_plan.caption = planner.build_caption(spec, video_plan.caption_body, video_plan.extra_hashtags)
     layout, canvas = planner.decide_layout(rules, int(info["width"]), int(info["height"]), args.layout)
     video_plan.layout, video_plan.canvas, video_plan.rules = layout, list(canvas), rules.to_dict()
     video_plan.notes += [f"guideline: {line}" for line in rules.applied]
