@@ -102,4 +102,10 @@ python3 -m unittest discover -s tests -v
 
 `./campaign-agent <campaign link or saved page>` reads the brief, asks Claude (Sonnet 5.5, your own plan, no API key) for one small plan, and runs the pipeline with that plan. Claude is asked again only when the run fails, at most twice. Usage is capped at $0.30 a campaign (`--budget`), and the plan is kept, so a rerun costs nothing unless it fails (`--replan` asks again). Work is in `~/campaign-runs/<campaign>/`.
 
+Add `--planner local` to use a model in Ollama instead of Claude (`--local-model`, default `gemma4:12b-it-q4_K_M`). It costs no Claude usage, keeps its own plan and videos (`plan-local.json`, `out-local/`), and knows fewer titles than Claude.
+
+```bash
+./campaign-agent page.html --planner local
+```
+
 Claude gets no tools: it can only fill known plan fields, so text from a web page cannot make it run anything. It does not write new code; what a brief needs and the tool lacks is listed as "not done". A brief hidden behind a login needs a page you saved.

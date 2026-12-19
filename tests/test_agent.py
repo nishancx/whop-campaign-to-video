@@ -32,7 +32,7 @@ class Fakes:
         log_file.write_text("WARNING nothing usable\n" * 500 + "No single movie or TV series gave a usable source")
         code = self.codes.pop(0)
         if code == 0:
-            out = log_file.parent / "out" / "ready"
+            out = Path(args[args.index("--out") + 1]) / "ready"
             out.mkdir(parents=True, exist_ok=True)
             (out / "a.mp4").write_bytes(b"x")
         return code
@@ -122,6 +122,63 @@ class LimitTests(Base):
     def test_titles_are_parsed_and_used_ones_left_out(self):
         works = stories.parse_titles("Alpha|film;Beta|TV series;;Gamma", {"alpha"})
         self.assertEqual([(w.title, w.kind) for w in works], [("Beta", "TV series"), ("Gamma", "TV series")])
+
+
+class LocalPlannerTests(Base):
+    def poster(self, plans, seen):
+        def post(url, body):
+            seen.append((url, body))
+            return {"message": {"content": json.dumps(plans.pop(0))}}
+
+        return post
+
+    def local(self, fakes, plans, seen):
+        job = agent.Campaign(self.tmp / "run", 0.30, asker=fakes.ask, runner=fakes.run, planner="local", poster=self.poster(plans, seen))
+        with contextlib.redirect_stdout(io.StringIO()):
+            return job.execute("page.html", SPEC, {}, [])
+
+    def test_same_flow_with_no_claude_at_all(self):
+        fakes, seen = Fakes([], [4, 0]), []
+        result = self.local(fakes, [PLAN, PLAN], seen)
+        self.assertEqual((result["status"], result["claude_usd"], fakes.asked, len(seen)), ("passed", 0.0, [], 2))
+        self.assertIn(agent.LOCAL_MODEL, result["planner"])
+        self.assertIn("EXIT CODE: 4", seen[1][1]["messages"][1]["content"])
+
+    def test_a_local_model_does_not_set_the_numbers_or_the_title(self):
+        self.local(Fakes([], [0]), [dict(PLAN, shots=6, song_seconds=10, count=3, title="on")], [])
+        saved = json.loads((self.tmp / "run" / "plan-local.json").read_text())
+        for key in agent.LOCAL_DEFAULTED:
+            self.assertNotIn(key, saved)
+        self.assertEqual(saved["titles"][0]["title"], "Alpha")
+
+    def test_the_request_stays_on_this_computer_and_frees_memory(self):
+        seen = []
+        self.local(Fakes([], [0]), [PLAN], seen)
+        url, body = seen[0]
+        self.assertTrue(url.startswith("http://127.0.0.1:"))
+        self.assertEqual((body["format"], body["keep_alive"], body["stream"]), (agent.SCHEMA, 0, False))
+
+    def test_local_and_claude_keep_their_own_plan_and_videos(self):
+        claude = agent.Campaign(self.tmp / "run", planner="claude")
+        local = agent.Campaign(self.tmp / "run", planner="local")
+        self.assertNotEqual(claude.plan_file, local.plan_file)
+        self.assertNotEqual(claude.out, local.out)
+
+    def test_bad_answers_and_a_stopped_server_are_clear(self):
+        for reply in ({}, {"message": {"content": "words"}}, {"message": {"content": "[1]"}}):
+            with self.subTest(reply=reply), self.assertRaises(agent.AgentError):
+                agent.ask_local("p", "m", lambda u, b: reply)
+        with mock.patch.object(agent.urllib.request, "urlopen", side_effect=agent.urllib.error.URLError("refused")):
+            with self.assertRaises(agent.AgentError) as ctx:
+                agent.ask_local("p", "m")
+        self.assertIn("ollama serve", str(ctx.exception))
+
+    def test_the_command_line_option(self):
+        with mock.patch.object(agent, "read_campaign", side_effect=agent.AgentError("x")), mock.patch.object(agent.shutil, "which", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(agent.main(["https://x", "--planner", "local"]), 1)  # no claude command is needed
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            agent.main(["https://x", "--planner", "gpt"])
 
 
 class InputTests(Base):

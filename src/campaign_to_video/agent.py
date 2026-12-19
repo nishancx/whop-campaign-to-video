@@ -1,6 +1,6 @@
 """Claude writes a plan, the pipeline runs it, and Claude is asked again only if the run fails.
 
-`campaign-agent <campaign link or saved page>`:
+`campaign-agent <campaign link or saved page> [--planner claude|local]`:
 
 1. read     the tool reads the brief and its documents itself (no Claude usage)
 2. plan     one Claude call writes a small JSON plan (kept and reused for the same campaign)
@@ -9,6 +9,9 @@
 
 Claude gets no tools. It can only fill in a plan with known fields, so text from a web page cannot make it
 run a command. It uses Claude Code on your own plan, with a spending cap per campaign.
+
+With `--planner local` the plan and repairs come from a model in Ollama on this computer instead: no
+Claude usage at all. A local model knows fewer titles and repairs less well.
 """
 
 from __future__ import annotations
@@ -21,6 +24,8 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -33,6 +38,11 @@ REPO = Path(__file__).resolve().parents[2]
 RUNS = Path.home() / "campaign-runs"
 MODEL = "claude-sonnet-5-5"
 DEFAULT_BUDGET = 0.30  # dollars of usage for one campaign, plan and repairs together
+PLANNERS = ("claude", "local")
+LOCAL_MODEL = "gemma4:12b-it-q4_K_M"
+# A small model fills every field, often with nonsense. It only chooses what needs knowledge; the rest keeps its default.
+LOCAL_DEFAULTED = ("count", "shots", "song_seconds", "title")
+OLLAMA = "http://127.0.0.1:11434"  # this computer only
 MAX_REPAIRS = 2
 BRIEF_CHARS = 6000
 LOG_CHARS = 2500
@@ -116,6 +126,49 @@ def _run_claude(cmd: List[str], cwd: Path) -> str:
     return done.stdout
 
 
+# ---------------------------------------------------------------- a local model, through Ollama
+
+
+Poster = Callable[[str, Dict[str, Any]], Dict[str, Any]]
+
+
+def _post(url: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=900) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:200]
+        raise AgentError(f"Ollama refused the request ({exc.code}): {detail}. See `ollama list` for your models") from exc
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise AgentError(f"cannot reach Ollama at {OLLAMA}: start it with `ollama serve` ({exc})") from exc
+    except json.JSONDecodeError as exc:
+        raise AgentError("Ollama gave no readable reply") from exc
+
+
+def local_request(prompt: str, model: str) -> Dict[str, Any]:
+    return {
+        "model": model,
+        "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
+        "format": SCHEMA,  # the model can only answer in the shape of a plan
+        "stream": False,
+        "think": False,
+        "options": {"temperature": 0, "num_ctx": 8192},
+        "keep_alive": 0,  # free the memory before the video work starts
+    }
+
+
+def ask_local(prompt: str, model: str, post: Poster = _post) -> Dict[str, Any]:
+    reply = post(f"{OLLAMA}/api/chat", local_request(prompt, model))
+    try:
+        data = json.loads(reply["message"]["content"])
+    except (KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise AgentError("the local model gave no plan") from exc
+    if not isinstance(data, dict):
+        raise AgentError("the local model gave no plan")
+    return data
+
+
 # ---------------------------------------------------------------- the plan
 
 
@@ -184,23 +237,33 @@ def _run_tool(args: List[str], log_file: Path) -> int:
 
 
 class Campaign:
-    def __init__(self, run_dir: Path, budget: float = DEFAULT_BUDGET, asker: Asker = _run_claude, runner: Runner = _run_tool):
+    def __init__(self, run_dir: Path, budget: float = DEFAULT_BUDGET, asker: Asker = _run_claude, runner: Runner = _run_tool,
+                 planner: str = "claude", local_model: str = LOCAL_MODEL, poster: Poster = _post):
         self.dir, self.budget, self.spent, self.asker, self.runner = run_dir.resolve(), budget, 0.0, asker, runner
+        self.planner, self.local_model, self.poster = planner, local_model, poster
+        # Each planner keeps its own plan and videos, so the two can be compared.
+        suffix = "" if planner == "claude" else f"-{planner}"
+        self.plan_file, self.out = self.dir / f"plan{suffix}.json", self.dir / f"out{suffix}"
+        self.suffix = suffix
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def ask(self, prompt: str, spec: CampaignSpec) -> Dict[str, Any]:
-        left = self.budget - self.spent
-        if left < 0.03:
-            raise AgentError(f"the spending limit of ${self.budget:.2f} for this campaign is used up")
-        plan, cost = parse_reply(self.asker(command(prompt, left), self.dir))
-        self.spent += cost
+        if self.planner == "local":
+            answer = ask_local(prompt, self.local_model, self.poster)
+            plan = {k: v for k, v in answer.items() if k not in LOCAL_DEFAULTED}
+        else:
+            left = self.budget - self.spent
+            if left < 0.03:
+                raise AgentError(f"the spending limit of ${self.budget:.2f} for this campaign is used up")
+            plan, cost = parse_reply(self.asker(command(prompt, left), self.dir))
+            self.spent += cost
         plan = clean(plan, spec)
-        (self.dir / "plan.json").write_text(json.dumps(plan, indent=2, ensure_ascii=False), encoding="utf-8")
+        self.plan_file.write_text(json.dumps(plan, indent=2, ensure_ascii=False), encoding="utf-8")
         return plan
 
     def saved_plan(self, spec: CampaignSpec) -> Optional[Dict[str, Any]]:
         try:
-            return clean(json.loads((self.dir / "plan.json").read_text(encoding="utf-8")), spec)
+            return clean(json.loads(self.plan_file.read_text(encoding="utf-8")), spec)
         except (OSError, json.JSONDecodeError):
             return None
 
@@ -208,24 +271,24 @@ class Campaign:
         brief = brief_text(spec, raw, warnings)
         plan = None if replan else self.saved_plan(spec)
         if plan is None:
-            print("[plan] asking Claude for a plan", flush=True)
+            print(f"[plan] asking {self.who} for a plan", flush=True)
             plan = self.ask(f"{FIELDS}\n\n{brief}\n\nWrite the plan.", spec)
         else:
-            print("[plan] using the saved plan (no Claude usage)", flush=True)
+            print("[plan] using the saved plan", flush=True)
         tried: List[str] = []
         for attempt in range(MAX_REPAIRS + 1):
             if plan.get("stop"):
                 return self.report("stopped", plan, plan["stop"])
             print(f"[run {attempt + 1}] {' '.join(options(plan))[:160]}", flush=True)
-            log_file = self.dir / f"run-{attempt + 1}.log"
-            code = self.runner(["auto", page, "--cache", str(self.dir / "cache"), "--out", str(self.dir / "out")] + options(plan), log_file)
+            log_file = self.dir / f"run{self.suffix}-{attempt + 1}.log"
+            code = self.runner(["auto", page, "--cache", str(self.dir / "cache"), "--out", str(self.out)] + options(plan), log_file)
             if code == 0 and self.videos():
                 return self.report("passed", plan, "")
             tail = log_file.read_text(encoding="utf-8", errors="replace")[-LOG_CHARS:] if log_file.is_file() else ""
             tried += [t["title"] for t in plan.get("titles") or []]
             if attempt == MAX_REPAIRS:
                 return self.report("failed", plan, f"the run still fails after {MAX_REPAIRS} repairs (exit code {code})")
-            print(f"[repair] the run failed (exit code {code}); asking Claude to change the plan", flush=True)
+            print(f"[repair] the run failed (exit code {code}); asking {self.who} to change the plan", flush=True)
             try:
                 plan = self.ask(
                     f"{FIELDS}\n\n{brief}\n\nThe last plan failed.\nPLAN: {json.dumps(plan, ensure_ascii=False)}\nEXIT CODE: {code}\n"
@@ -237,12 +300,16 @@ class Campaign:
                 return self.report("failed", plan, str(exc))
         return self.report("failed", plan, "no run was made")
 
+    @property
+    def who(self) -> str:
+        return "Claude" if self.planner == "claude" else f"the local model {self.local_model}"
+
     def videos(self) -> List[str]:
-        return sorted(str(p) for p in (self.dir / "out" / "ready").glob("*.mp4"))
+        return sorted(str(p) for p in (self.out / "ready").glob("*.mp4"))
 
     def report(self, status: str, plan: Dict[str, Any], reason: str) -> Dict[str, Any]:
-        result = {"status": status, "reason": reason, "videos": self.videos(), "missing": plan.get("missing") or [], "claude_usd": round(self.spent, 3)}
-        (self.dir / "report.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+        result = {"status": status, "reason": reason, "videos": self.videos(), "missing": plan.get("missing") or [], "claude_usd": round(self.spent, 3), "planner": self.who}
+        (self.dir / f"report{self.suffix}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
         return result
 
 
@@ -278,23 +345,25 @@ def read_campaign(campaign: str, runs: Path) -> Tuple[Path, str, Dict[str, Any],
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    p = argparse.ArgumentParser(prog="campaign-agent", description="Claude plans, the pipeline runs, Claude repairs only on failure.")
+    p = argparse.ArgumentParser(prog="campaign-agent", description="A planner (Claude or a local model) plans, the pipeline runs, and it is asked again only on failure.")
     p.add_argument("campaign", help="campaign link, or a page you saved while logged in")
+    p.add_argument("--planner", choices=PLANNERS, default="claude", help="who writes the plan: claude (default) or a local Ollama model")
+    p.add_argument("--local-model", default=LOCAL_MODEL, help="Ollama model for --planner local (default %(default)s)")
     p.add_argument("--budget", type=float, default=DEFAULT_BUDGET, help="most Claude usage for this campaign, in dollars (default %(default)s)")
     p.add_argument("--replan", action="store_true", help="ask for a new plan instead of using the saved one")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    if not shutil.which("claude"):
+    if args.planner == "claude" and not shutil.which("claude"):
         print("The claude command is not installed. Install Claude Code first.")
         return 2
     try:
         run_dir, page, raw, spec, warnings = read_campaign(args.campaign, RUNS)
-        job = Campaign(run_dir, args.budget)
+        job = Campaign(run_dir, args.budget, planner=args.planner, local_model=args.local_model)
         result = job.execute(page, spec, raw, warnings, args.replan)
     except (AgentError, subprocess.TimeoutExpired) as exc:
         print(f"\nStopped: {exc}")
         return 1
-    print(f"\nResult: {result['status']}  (Claude usage ${result['claude_usd']:.3f})")
+    print(f"\nResult: {result['status']}  (planner: {result['planner']}, Claude usage ${result['claude_usd']:.3f})")
     for video in result["videos"]:
         print(f"  video    {video}")
     if result["reason"]:
