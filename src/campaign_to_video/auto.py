@@ -57,6 +57,7 @@ class Made:
     qa_passed: bool
     failed: List[str] = field(default_factory=list)
     window: str = ""
+    provided: bool = False  # cut from the campaign's own footage, whose logos and subtitles are the brand's business
 
 
 def _step(number: int, total: int, text: str) -> None:
@@ -127,7 +128,7 @@ def _deliver(work: Path, ready: Path, base: str, spec: CampaignSpec, source: Opt
 
     return Made(
         video, caption, checklist, probe(video)["duration"], bool(report["passed"]),
-        [c["name"] for c in report["checks"] if not c["ok"]], window,
+        [c["name"] for c in report["checks"] if not c["ok"]], window, provided=source is None,
     )
 
 
@@ -245,6 +246,20 @@ def _picture_verifier(cache: Path, notes: List[str], rules: Dict[str, Any]) -> A
     return verify
 
 
+def _stream_check(cache: Path, rules: Dict[str, Any]) -> Any:
+    """A check before downloading: look at frames from the stream for what the rules refuse. None if nothing to check."""
+    marks, subtitles = bool(rules.get("no_watermarks")), bool(rules.get("no_burned_subtitles"))
+    if not (marks or subtitles):
+        return None
+    from . import ocr
+
+    def check(item: Any) -> Optional[str]:
+        address = sourcing.stream_address(item)
+        return ocr.check_stream(address, item.duration, marks, subtitles, cache) if address else None
+
+    return check
+
+
 def _story_source(
     args: Any, spec: CampaignSpec, rules: Any, folder: Path, llm: Any, notes: List[str], max_titles: int = 10
 ) -> Optional[Tuple[List[pick.Clip], Dict[str, Any], List[Dict[str, Any]]]]:
@@ -292,6 +307,7 @@ def _story_source(
             source_rules["reject_words"] = list(source_rules.get("reject_words") or []) + list(source_rules.get("scene_reject_words") or [])
             extra = {"montage": False, "queries": stories.scene_queries(work), "providers": ["youtube", "studios"]}
             count = max_scenes
+        extra["precheck"] = _stream_check(args.cache, rules.source)
         if helper:
             helper.status("search", f"{work.title} ({'separate scenes' if scenes else 'compilation'})")
             extra["screen"] = lambda found: helper.screen(work.title, found)
@@ -322,6 +338,8 @@ def _story_source(
                     left = [(w.title, w.kind) for w in queue]
                     changed = helper.change_titles(spec.description[:300], tried, left, f"nothing usable for {work.title}")
                     queue = [stories.Work(t, k) for t, k in changed if t.lower() not in used_titles]
+                    ahead = {w.title.lower() for w in queue}
+                    works[:] = queue + [w for w in works if w.title.lower() not in ahead]  # the next method uses the new order
                 continue
             clips, records = got
             if scenes:
@@ -443,7 +461,8 @@ def _review(args: Any, made: List[Made], goal: str) -> None:
     if helper is None:
         return
     for item in made:
-        ok, problem = helper.judge(item.video, advising.FINAL_QUESTION.format(goal=goal[:200]), "final check")
+        question = advising.PROVIDED_QUESTION if item.provided else advising.FINAL_QUESTION
+        ok, problem = helper.judge(item.video, question.format(goal=goal[:200]), "final check")
         if not ok:
             item.qa_passed = False
             item.failed.append(f"local model: {problem}")

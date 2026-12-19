@@ -159,3 +159,8 @@ FINAL_QUESTION = (
     "It is not ok if the picture shows other channel names or logos, reaction faces, blank or black frames, or scenes "
     "that clearly do not fit the goal. Is it ok? If not, say the problem."
 )
+PROVIDED_QUESTION = (
+    "These frames come from a finished short video cut from the campaign's own footage, made for: {goal}. "
+    "Logos, watermarks, channel names and subtitles belong to that footage and are fine. It is not ok only if the "
+    "picture is blank, black or broken. Is it ok? If not, say the problem."
+)

@@ -634,6 +634,7 @@ def find_footage(
     work: Optional[stories.Work] = None,
     verifier: Optional[Callable[[Path], Optional[str]]] = None,
     screen: Optional[Callable[[List[Found]], List[Found]]] = None,
+    precheck: Optional[Callable[[Found], Optional[str]]] = None,
 ) -> List[Dict[str, Any]]:
     """Search, rank and download up to `count` clips into `folder`. Returns a record for each file saved.
 
@@ -697,6 +698,10 @@ def find_footage(
                 if min_views and item.views and item.views < min_views:
                     log.warning("skipping %s: only %d views, so it is probably not a well-made compilation", item.title[:50] or item.id, item.views)
                     continue
+            reason = precheck(item) if precheck else None
+            if reason:
+                log.warning("not downloading %s: %s", item.title[:50] or item.id, reason)
+                continue
             try:
                 try:
                     files = (downloader or _download)(item, folder, max_bytes)
@@ -732,6 +737,21 @@ def find_footage(
 def picture_grade(width: int, height: int) -> int:
     """The "p" grade of a picture. A wide film frame such as 1920x800 counts as 1080p, by its width."""
     return max(int(height or 0), int(width or 0) * 9 // 16)
+
+
+def stream_address(item: Found, runner: Optional[Runner] = None) -> str:
+    """The address of the picture stream, to look at frames without downloading. "" if there is none."""
+    base = download._ytdlp_command()
+    cand = download.classify(item.url, allow_any_host=(item.provider == "web"))
+    if not base or cand.kind not in ("youtube", "ytdlp"):
+        return ""
+    cmd = base + ["-f", "bv*[height<=1080]/b[height<=1080]", "-g", "--no-warnings", "--socket-timeout", "20", "--geo-bypass-country", "US", item.url]
+    try:
+        lines = (runner or _run)(cmd).strip().splitlines()
+    except SourcingError as exc:
+        log.debug("no stream address for %s: %s", item.url, exc)
+        return ""
+    return lines[0] if lines and lines[0].startswith("https://") else ""
 
 
 def inspect(item: Found, runner: Optional[Runner] = None) -> Found:

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -103,14 +104,17 @@ def sample_frames(video: Path, folder: Path, count: int = SAMPLES, duration: Opt
                 capture_output=True, text=True, check=True).stdout.strip())
         except (OSError, subprocess.CalledProcessError, ValueError) as exc:
             raise OcrError(f"cannot read the length of {video.name}: {exc}") from exc
-    frames = []
-    for i in range(count):
+    def grab(i: int) -> Optional[Path]:
         at = duration * (0.1 + 0.8 * (i + 0.5) / count)
         path = folder / f"f{i:02d}.png"
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{at:.2f}", "-i", str(video), "-frames:v", "1", "-vf", "scale=1280:-2", str(path)], capture_output=True)
-        if path.is_file():
-            frames.append(path)
-    return frames
+        try:  # seeking first means a stream only sends the bytes around each frame
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{at:.2f}", "-i", str(video), "-frames:v", "1", "-vf", "scale=1280:-2", str(path)], capture_output=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            return None
+        return path if path.is_file() else None
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        return [p for p in pool.map(grab, range(count)) if p]
 
 
 def subtitle_like(boxes: List[Dict]) -> bool:
@@ -150,11 +154,11 @@ MARK_PIXELS = 200  # edge pixels that stay put in one corner
 MARK_GROUPS = 3  # in at least this many groups
 
 
-def mark_frames(video: Path, count: int = MARK_FRAMES) -> List["Image.Image"]:
+def mark_frames(video: Path, count: int = MARK_FRAMES, duration: Optional[float] = None) -> List["Image.Image"]:
     from PIL import Image
 
     with tempfile.TemporaryDirectory(prefix="campaign-mark-") as tmp:
-        frames = sample_frames(video, Path(tmp), count)
+        frames = sample_frames(video, Path(tmp), count, duration)
         out = []
         for path in frames:
             with Image.open(path) as img:
@@ -197,3 +201,34 @@ def fixed_mark(video: Path, frames: Optional[List["Image.Image"]] = None) -> Tup
         if len(values) >= MARK_GROUPS and values[MARK_GROUPS - 1] >= MARK_PIXELS:
             return True, f"a mark stays in the {name} corner across different shots"
     return False, "no fixed mark in the corners"
+
+
+# ---------------------------------------------------------------- checking before downloading
+
+
+def check_stream(address: str, duration: float, marks: bool = True, subtitles: bool = True, cache: Path = Path("cache")) -> Optional[str]:
+    """Look at frames taken straight from a video's stream, so a bad source is refused before the whole file
+    is downloaded. Returns why to refuse it, or None when it looks clean or could not be checked."""
+    if not address or duration <= 0:
+        return None
+    if marks:
+        try:
+            frames = mark_frames(address, duration=duration)  # type: ignore[arg-type]
+        except (OcrError, OSError) as exc:
+            log.debug("cannot sample the stream: %s", exc)
+            return None
+        if len(frames) >= MARK_FRAMES * 3 // 4:
+            found, detail = fixed_mark(Path("stream"), frames)
+            if found:
+                return f"it has a watermark: {detail}"
+    if subtitles:
+        try:
+            with tempfile.TemporaryDirectory(prefix="campaign-stream-") as tmp:
+                images = sample_frames(address, Path(tmp), SAMPLES, duration)  # type: ignore[arg-type]
+                if len(images) >= SAMPLES // 2:
+                    found_subs, detail = burned_subtitles(Path("stream"), frames=images, cache=cache)
+                    if found_subs:
+                        return f"subtitles are burned into the picture ({detail})"
+        except (OcrError, OSError) as exc:
+            log.debug("cannot read text from the stream: %s", exc)
+    return None
