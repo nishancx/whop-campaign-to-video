@@ -488,8 +488,8 @@ class StorySourceTests(unittest.TestCase):
         self.assertEqual(seen["work"].title, "Alpha")
         self.assertIsNotNone(seen["verifier"])
 
-    def test_the_subtitle_check_follows_the_rules(self):
-        self.rules.source["no_burned_subtitles"] = False
+    def test_the_picture_check_follows_the_rules(self):
+        self.rules.source.update(no_burned_subtitles=False, no_watermarks=False, min_height=0, fallback_min_height=0)
         seen = {}
 
         def find(s, folder, count, **kwargs):
@@ -505,18 +505,28 @@ class StorySourceTests(unittest.TestCase):
         with mock.patch.object(auto.stories, "discover_works", return_value=[]), contextlib.redirect_stdout(io.StringIO()), self.assertLogs("campaign_to_video", level="WARNING"):
             self.assertIsNone(auto._story_source(self.args, spec(), self.rules, self.folder, None, []))
 
-    def test_the_subtitle_verifier_rejects_notes_when_it_cannot_run_and_accepts(self):
+    def test_the_picture_verifier_rejects_small_marked_or_subtitled_files(self):
         notes = []
-        verify = auto._subtitle_verifier(self.tmp, notes)
-        with mock.patch("campaign_to_video.ocr.burned_subtitles", return_value=(True, "subtitle-like text in 5 of 10 sampled frames")):
+        verify = auto._picture_verifier(self.tmp, notes, self.rules.source)
+        size = {"width": 1920, "height": 1080}
+        with mock.patch("campaign_to_video.build.probe", lambda p: size), mock.patch("campaign_to_video.ocr.fixed_mark", return_value=(False, "")), \
+                mock.patch("campaign_to_video.ocr.burned_subtitles", return_value=(False, "none")):
+            self.assertIsNone(verify(Path("v.mp4")))
+            size.update(width=1280, height=720)
+            self.assertIn("only 720p", verify(Path("v.mp4")))
+            size.update(width=1920, height=800)  # a wide film frame is still 1080p
+            self.assertIsNone(verify(Path("v.mp4")))
+        with mock.patch("campaign_to_video.build.probe", lambda p: {"width": 1920, "height": 1080}), \
+                mock.patch("campaign_to_video.ocr.fixed_mark", return_value=(True, "a mark stays in the bottom-right corner")), \
+                mock.patch("campaign_to_video.ocr.burned_subtitles", return_value=(False, "none")):
+            self.assertIn("watermark", verify(Path("v.mp4")))
+        with mock.patch("campaign_to_video.build.probe", lambda p: {"width": 1920, "height": 1080}), \
+                mock.patch("campaign_to_video.ocr.fixed_mark", return_value=(None, "no frames")), \
+                mock.patch("campaign_to_video.ocr.burned_subtitles", return_value=(True, "in 5 of 10 frames")):
             self.assertIn("burned into the picture", verify(Path("v.mp4")))
-        with mock.patch("campaign_to_video.ocr.burned_subtitles", return_value=(False, "none")):
-            self.assertIsNone(verify(Path("v.mp4")))
-        with mock.patch("campaign_to_video.ocr.burned_subtitles", return_value=(None, "needs macOS")):
-            self.assertIsNone(verify(Path("v.mp4")))
-            self.assertIsNone(verify(Path("v.mp4")))
-        self.assertEqual(len(notes), 1)  # the "could not run" note is written once
-        self.assertIn("needs macOS", notes[0])
+            verify(Path("v.mp4"))
+        self.assertEqual(len(notes), 1)  # "could not run" is noted once
+        self.assertIsNone(auto._picture_verifier(self.tmp, [], {}))
 
 
 def stories_work(title, kind="film"):

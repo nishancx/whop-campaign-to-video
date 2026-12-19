@@ -671,8 +671,9 @@ def find_footage(
                 if english and item.language and not item.language.lower().startswith("en"):
                     log.warning("skipping %s: its language is %s, and the rules say English footage only", item.title[:50] or item.id, item.language)
                     continue
-                if item.height and item.height < min_height:
-                    log.warning("skipping %s: only %dp, the rules ask for %dp or better", item.title[:50] or item.id, item.height, min_height)
+                grade = picture_grade(item.width, item.height)
+                if grade and grade < min_height:
+                    log.warning("skipping %s: only %dp, the rules ask for %dp or better", item.title[:50] or item.id, grade, min_height)
                     continue
                 if min_views and item.views and item.views < min_views:
                     log.warning("skipping %s: only %d views, so it is probably not a well-made compilation", item.title[:50] or item.id, item.views)
@@ -707,6 +708,11 @@ def find_footage(
     if not records:
         raise SourcingError("none of the best search results could be used")
     return records
+
+
+def picture_grade(width: int, height: int) -> int:
+    """The "p" grade of a picture. A wide film frame such as 1920x800 counts as 1080p, by its width."""
+    return max(int(height or 0), int(width or 0) * 9 // 16)
 
 
 def inspect(item: Found, runner: Optional[Runner] = None) -> Found:

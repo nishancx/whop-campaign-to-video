@@ -136,3 +136,64 @@ def burned_subtitles(video: Path, reader: Optional[Reader] = None, frames: Optio
         return None, str(exc)
     share = sum(found) / len(found)
     return share >= FRAME_SHARE, f"subtitle-like text in {sum(found)} of {len(found)} sampled frames"
+
+
+# ---------------------------------------------------------------- logos and watermarks
+# A mark burned into a video is the same pixels in the same corner while the picture behind it changes.
+# Text reading misses many logos, so this compares edges between frames of different shots instead.
+
+MARK_SIZE = (640, 360)
+MARK_FRAMES = 36
+MARK_GROUP = 4  # neighbouring sampled frames compared together
+MARK_CHANGE = 8.0  # the frames of a group must differ at least this much (mean grey), or it is one held shot
+MARK_PIXELS = 200  # edge pixels that stay put in one corner
+MARK_GROUPS = 3  # in at least this many groups
+
+
+def mark_frames(video: Path, count: int = MARK_FRAMES) -> List["Image.Image"]:
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory(prefix="campaign-mark-") as tmp:
+        frames = sample_frames(video, Path(tmp), count)
+        out = []
+        for path in frames:
+            with Image.open(path) as img:
+                out.append(img.convert("L").resize(MARK_SIZE))
+    return out
+
+
+def mark_scores(frames: List["Image.Image"]) -> Dict[str, List[int]]:
+    """Per corner, the number of edge pixels that stayed put in each group of different shots, largest first."""
+    from PIL import ImageChops, ImageFilter, ImageStat
+
+    w, h = MARK_SIZE
+    cw, ch = w // 4, int(h * 0.22)
+    corners = {"top-left": (2, 2, cw, ch), "top-right": (w - cw, 2, w - 2, ch), "bottom-left": (2, h - ch, cw, h - 2), "bottom-right": (w - cw, h - ch, w - 2, h - 2)}
+    edges = [f.filter(ImageFilter.FIND_EDGES).point(lambda v: 255 if v > 48 else 0) for f in frames]
+    scores: Dict[str, List[int]] = {name: [] for name in corners}
+    for i in range(0, len(frames) - MARK_GROUP + 1, 2):
+        group = frames[i : i + MARK_GROUP]
+        if min(ImageStat.Stat(ImageChops.difference(a, b)).mean[0] for a, b in zip(group, group[1:])) < MARK_CHANGE:
+            continue
+        for name, box in corners.items():
+            kept = edges[i].crop(box)
+            for other in edges[i + 1 : i + MARK_GROUP]:
+                kept = ImageChops.darker(kept, other.crop(box).filter(ImageFilter.MaxFilter(3)))
+            pixels, width = list(kept.getdata()), kept.width
+            rows = [sum(1 for v in pixels[r * width : (r + 1) * width] if v) for r in range(kept.height)]
+            scores[name].append(sum(n for n in rows if n < width * 0.6))  # a full-width line is a black-bar edge, not a mark
+    return {name: sorted(values, reverse=True) for name, values in scores.items()}
+
+
+def fixed_mark(video: Path, frames: Optional[List["Image.Image"]] = None) -> Tuple[Optional[bool], str]:
+    """(True/False, detail): is there a logo or watermark in a corner? None when the check could not run."""
+    try:
+        images = frames if frames is not None else mark_frames(video)
+    except (OcrError, OSError) as exc:
+        return None, str(exc)
+    if len(images) < MARK_GROUP:
+        return None, "too few frames could be read"
+    for name, values in mark_scores(images).items():
+        if len(values) >= MARK_GROUPS and values[MARK_GROUPS - 1] >= MARK_PIXELS:
+            return True, f"a mark stays in the {name} corner across different shots"
+    return False, "no fixed mark in the corners"

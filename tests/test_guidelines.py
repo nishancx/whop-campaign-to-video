@@ -357,6 +357,13 @@ class SourcingFollowsRulesTests(unittest.TestCase):
         self.assertEqual(saved, ["low"])  # the fallback, because no 1080p video exists
         self.assertTrue(any("1080p or better" in line for line in logs.output))
 
+    def test_the_house_rules_have_no_lower_fallback_than_1080p(self):
+        source = guidelines.resolve(spec(), "sound_edit", True).source
+        self.assertEqual((source["min_height"], source["fallback_min_height"]), (1080, 1080))
+        self.assertTrue(source["no_watermarks"])
+        self.assertEqual(sourcing.picture_grade(1920, 800), 1080)
+        self.assertEqual(sourcing.picture_grade(1280, 720), 720)
+
     def test_a_strict_height_without_a_fallback_leaves_nothing(self):
         def inspector(item):
             item.height = 720
@@ -427,6 +434,52 @@ class SourcingFollowsRulesTests(unittest.TestCase):
         self.assertEqual(sourcing.score(spanish, min_seconds=90, montage=True, english=True), sourcing.score(spanish, min_seconds=90, montage=True, english=False) - 8)
         self.assertEqual(sourcing.score(ai, min_seconds=90, montage=True, real=True), -float("inf"))
         self.assertGreater(sourcing.score(ai, min_seconds=90, montage=True, real=False), -float("inf"))
+
+
+class FixedMarkTests(unittest.TestCase):
+    def frames(self, mark, count=12, seed=3):
+        import random
+
+        from PIL import Image, ImageDraw
+
+        rng = random.Random(seed)
+        out = []
+        for i in range(count):
+            img = Image.new("L", ocr.MARK_SIZE, 20 + (i * 53) % 200)  # a different shot each time
+            draw = ImageDraw.Draw(img)
+            for _ in range(30):
+                x, y = rng.randrange(100, 500), rng.randrange(90, 260)
+                draw.rectangle([x, y, x + 60, y + 40], fill=rng.randrange(255))
+            if mark:
+                for k in range(8):  # a small logo in the bottom-right corner
+                    draw.rectangle([540 + k * 10, 320, 545 + k * 10, 345], fill=255, outline=0)
+            out.append(img)
+        return out
+
+    def test_a_logo_that_stays_across_shots_is_found(self):
+        found, detail = ocr.fixed_mark(Path("v.mp4"), self.frames(True))
+        self.assertTrue(found)
+        self.assertIn("bottom-right", detail)
+
+    def test_changing_pictures_with_no_logo_are_clean(self):
+        self.assertIs(ocr.fixed_mark(Path("v.mp4"), self.frames(False))[0], False)
+
+    def test_one_held_shot_is_not_a_logo(self):
+        still = self.frames(True, count=1) * 12
+        self.assertIs(ocr.fixed_mark(Path("v.mp4"), still)[0], False)
+
+    def test_black_bar_edges_are_not_a_logo(self):
+        from PIL import ImageDraw
+
+        frames = self.frames(False)
+        for img in frames:
+            draw = ImageDraw.Draw(img)
+            draw.rectangle([0, 0, 640, 40], fill=0)
+            draw.rectangle([0, 320, 640, 360], fill=0)
+        self.assertIs(ocr.fixed_mark(Path("v.mp4"), frames)[0], False)
+
+    def test_too_few_frames_gives_none(self):
+        self.assertIsNone(ocr.fixed_mark(Path("v.mp4"), self.frames(True, count=2))[0])
 
 
 class OcrTests(unittest.TestCase):

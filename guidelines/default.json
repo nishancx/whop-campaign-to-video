@@ -6,9 +6,10 @@
       "english_us_only": true,
       "real_footage_only": true,
       "min_height": 1080,
-      "fallback_min_height": 720,
+      "fallback_min_height": 1080,
       "no_burned_subtitles": true,
-      "never_reuse": true
+      "never_reuse": true,
+      "no_watermarks": true
     },
     "layout": {
       "shape": "native",

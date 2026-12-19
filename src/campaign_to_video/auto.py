@@ -187,17 +187,41 @@ def montage_wanted(args: Any, spec: CampaignSpec, archetype: str) -> bool:
     return archetype == "sound_edit" and not spec.footage_links and not args.footage_dir and not args.no_find
 
 
-def _subtitle_verifier(cache: Path, notes: List[str]) -> Any:
-    """A check for sourcing: reject a download that has subtitles burned into the picture (a rule from the guidelines)."""
-    from . import ocr
+def _picture_verifier(cache: Path, notes: List[str], rules: Dict[str, Any]) -> Any:
+    """A check for sourcing, run on the downloaded file: the picture size, burned-in subtitles and watermarks,
+    as the rules ask. None when the rules ask for none of them."""
+    height = int(rules.get("fallback_min_height") or rules.get("min_height") or 0)
+    subtitles, marks = bool(rules.get("no_burned_subtitles")), bool(rules.get("no_watermarks"))
+    if not (height or subtitles or marks):
+        return None
+    from . import build, ocr
+
+    def note(text: str) -> None:
+        if text not in notes:
+            notes.append(text)
 
     def verify(path: Path) -> Optional[str]:
-        found, detail = ocr.burned_subtitles(path, cache=cache)
-        if found is None:
-            if not any("subtitle check" in n for n in notes):
-                notes.append(f"the subtitle check could not run ({detail}); look at the source for burned-in subtitles")
-            return None
-        return f"subtitles are burned into the picture ({detail})" if found else None
+        if height:
+            try:
+                info = build.probe(path)
+                grade = sourcing.picture_grade(int(info["width"]), int(info["height"]))
+                if grade < height:
+                    return f"the file is only {grade}p, and the rules ask for {height}p or better"
+            except build.BuildError as exc:
+                return f"the file cannot be read ({exc})"
+        if marks:
+            found, detail = ocr.fixed_mark(path)
+            if found is None:
+                note(f"the watermark check could not run ({detail}); look for a logo in the corners")
+            elif found:
+                return f"it has a watermark: {detail}"
+        if subtitles:
+            found, detail = ocr.burned_subtitles(path, cache=cache)
+            if found is None:
+                note(f"the subtitle check could not run ({detail}); look at the source for burned-in subtitles")
+            elif found:
+                return f"subtitles are burned into the picture ({detail})"
+        return None
 
     return verify
 
@@ -218,7 +242,7 @@ def _story_source(
     if not works:
         log.warning("no film or TV titles could be found for this brief")
         return None
-    verifier = _subtitle_verifier(args.cache, notes) if rules.source.get("no_burned_subtitles") else None
+    verifier = _picture_verifier(args.cache, notes, rules.source)
     max_bytes = min(args.max_mb, sourcing.DEFAULT_MAX_BYTES // (1024 * 1024)) * 1024 * 1024
     for work in works[:max_titles]:
         print(f"      trying {work.kind}: {work.title}", flush=True)

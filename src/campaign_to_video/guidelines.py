@@ -120,11 +120,14 @@ def resolve(spec: CampaignSpec, archetype: str, story_wanted: bool, guidelines: 
     if src.get("real_footage_only"):
         rules.applied.append("real footage only; nothing is generated")
     if src.get("min_height"):
-        rules.applied.append(f"source at least {src['min_height']}p (down to {src.get('fallback_min_height', src['min_height'])}p only if nothing better exists)")
+        low = src.get("fallback_min_height", src["min_height"])
+        rules.applied.append(f"source at least {src['min_height']}p" + (f" (down to {low}p only if nothing better exists)" if low < src["min_height"] else ", with no lower fallback"))
     if src.get("no_burned_subtitles"):
         rules.applied.append("no source with subtitles burned into the picture")
     if src.get("require_mood_words"):
         rules.applied.append("the source must say it shows the brief's mood (for example sad or goodbye scenes), not fights or action")
+    if src.get("no_watermarks"):
+        rules.applied.append("no source with a logo or watermark in a corner")
     if src.get("single_title"):
         rules.applied.append("all shots from one single movie or TV series, so the video tells one story")
     if rules.story.get("shots"):
