@@ -114,4 +114,6 @@ With a local run the model also takes part in each step: it screens search resul
 ./campaign-agent --status
 ```
 
+If YouTube asks to "sign in to confirm you're not a bot", `--youtube-login chrome` retries with your browser's YouTube login. It is off by default, used only after a refusal, and never written to a file. YouTube can limit an account that downloads a lot, so a spare account is safer.
+
 Claude gets no tools: it can only fill known plan fields, so text from a web page cannot make it run anything. It does not write new code; what a brief needs and the tool lacks is listed as "not done". A brief hidden behind a login needs a page you saved.

@@ -29,7 +29,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import extract, ingest, route
+from . import download, extract, ingest, route
 from .models import CampaignSpec
 
 log = logging.getLogger("campaign_to_video.agent")
@@ -372,6 +372,7 @@ def read_campaign(campaign: str, runs: Path) -> Tuple[Path, str, Dict[str, Any],
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(prog="campaign-agent", description="A planner (Claude or a local model) plans, the pipeline runs, and it is asked again only on failure.")
     p.add_argument("campaign", nargs="?", help="campaign link, or a page you saved while logged in")
+    p.add_argument("--youtube-login", metavar="BROWSER", help="when YouTube blocks, retry with your login from this browser (such as chrome); off by default")
     p.add_argument("--status", action="store_true", help="show where the runs are, then stop")
     p.add_argument("--advisor", dest="advisor", action="store_true", default=None,
                    help="have the local model take part in each step (on by default with --planner local)")
@@ -387,6 +388,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     if not args.campaign:
         p.error("give a campaign link or a saved page, or use --status")
+    if args.youtube_login:
+        try:
+            download.set_login(args.youtube_login)  # the pipeline inherits it
+        except ValueError as exc:
+            p.error(str(exc))
     if args.planner == "claude" and not shutil.which("claude"):
         print("The claude command is not installed. Install Claude Code first.")
         return 2

@@ -147,7 +147,13 @@ def find_song(
 
 def _run(cmd: List[str]) -> str:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=300).stdout
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=300).stdout
+        except subprocess.CalledProcessError as exc:
+            retry = download.with_login(cmd, str(exc.stderr))
+            if retry is None:
+                raise
+            return subprocess.run(retry, capture_output=True, text=True, check=True, timeout=300).stdout
     except (OSError, subprocess.SubprocessError) as exc:
         raise LyricsError(f"{exc} {(getattr(exc, 'stderr', '') or '')[-200:]}") from exc
 

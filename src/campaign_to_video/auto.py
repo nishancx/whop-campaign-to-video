@@ -524,6 +524,13 @@ def resolve_source(args: Any) -> Tuple[str, Optional[str]]:
 
 
 def run_auto(args: Any) -> int:
+    login = getattr(args, "youtube_login", None)
+    if isinstance(login, str) and login:
+        try:
+            download.set_login(login)
+        except ValueError as exc:
+            log.error("%s", exc)
+            return EXIT_INGEST
     started = time.time()
     total = 5
     _step(1, total, "Reading the campaign")

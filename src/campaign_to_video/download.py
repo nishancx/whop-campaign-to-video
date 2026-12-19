@@ -13,6 +13,7 @@ import html as html_lib
 import importlib.util
 import ipaddress
 import logging
+import os
 import re
 import shutil
 import socket
@@ -72,6 +73,29 @@ def _project_ytdlp() -> Optional[Path]:
     """The yt-dlp in the project's own newer-Python environment, if it was set up."""
     path = Path(__file__).resolve().parents[2] / ".venv-ytdlp" / "bin" / "yt-dlp"
     return path if path.is_file() else None
+
+
+LOGIN_ENV = "CAMPAIGN_YOUTUBE_LOGIN"  # set by --youtube-login; off unless you turn it on
+LOGIN_BROWSERS = ("chrome", "firefox", "safari", "brave", "edge", "chromium")
+BLOCKED = "not a bot"
+
+
+def set_login(value: str) -> None:
+    """Allow yt-dlp to use your YouTube login from a browser (such as "chrome" or "chrome:Profile 2")."""
+    browser = value.split(":", 1)[0].lower()
+    if browser not in LOGIN_BROWSERS:
+        raise ValueError(f"unknown browser '{browser}'; use one of {', '.join(LOGIN_BROWSERS)}")
+    os.environ[LOGIN_ENV] = value
+
+
+def with_login(cmd: List[str], error: str) -> Optional[List[str]]:
+    """The same command using your login, or None. The login is used ONLY after YouTube has refused the
+    command without it, and only for yt-dlp. The cookies are read by yt-dlp and never written to a file."""
+    value = os.environ.get(LOGIN_ENV, "")
+    if not value or BLOCKED not in error or "--cookies-from-browser" in cmd:
+        return None
+    log.warning("YouTube refused without a login: trying again with your %s login", value.split(":", 1)[0])
+    return cmd[:-1] + ["--cookies-from-browser", value, "--sleep-requests", "1", cmd[-1]]
 
 
 def _ytdlp_command() -> Optional[List[str]]:
@@ -351,7 +375,13 @@ def _youtube(cand: Candidate, dest_dir: Path, max_bytes: int) -> Path:
         "--print", "after_move:filepath", "-o", template, cand.url,
     ]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=900)
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=900)
+        except subprocess.CalledProcessError as exc:
+            retry = with_login(cmd, str(exc.stderr))
+            if retry is None:
+                raise
+            result = subprocess.run(retry, capture_output=True, text=True, check=True, timeout=900)
     except subprocess.CalledProcessError as exc:
         # --max-downloads ends with exit code 101 after a successful download
         if exc.returncode == 101 and exc.stdout.strip():

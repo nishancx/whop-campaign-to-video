@@ -339,7 +339,13 @@ def _get_json(url: str, headers: Dict[str, str]) -> Dict[str, Any]:
 
 def _run(cmd: List[str]) -> str:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=120).stdout
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=120).stdout
+        except subprocess.CalledProcessError as exc:
+            retry = download.with_login(cmd, str(exc.stderr))
+            if retry is None:
+                raise
+            return subprocess.run(retry, capture_output=True, text=True, check=True, timeout=120).stdout
     except (OSError, subprocess.SubprocessError) as exc:
         stderr = getattr(exc, "stderr", "") or ""
         raise SourcingError(f"search failed: {exc} {stderr[-200:]}") from exc
