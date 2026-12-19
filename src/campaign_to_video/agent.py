@@ -201,6 +201,19 @@ def clean(plan: Dict[str, Any], spec: CampaignSpec) -> Dict[str, Any]:
     return out
 
 
+def status_text(runs: Path) -> str:
+    """Where the latest run of each campaign is."""
+    lines = []
+    for path in sorted(runs.glob("*/status*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        lines.append(f"{path.parent.name}")
+        lines += [f"  {h['time']}  {h['step']}: {h['detail']}" for h in data.get("history", [])[-8:]]
+    return "\n".join(lines) or "no run has written a status yet"
+
+
 def options(plan: Dict[str, Any]) -> List[str]:
     """The plan as options of the video tool."""
     args = ["--montage", plan["montage"], "--no-llm"]
@@ -238,13 +251,16 @@ def _run_tool(args: List[str], log_file: Path) -> int:
 
 class Campaign:
     def __init__(self, run_dir: Path, budget: float = DEFAULT_BUDGET, asker: Asker = _run_claude, runner: Runner = _run_tool,
-                 planner: str = "claude", local_model: str = LOCAL_MODEL, poster: Poster = _post):
+                 planner: str = "claude", local_model: str = LOCAL_MODEL, poster: Poster = _post, advisor: Optional[bool] = None):
         self.dir, self.budget, self.spent, self.asker, self.runner = run_dir.resolve(), budget, 0.0, asker, runner
         self.planner, self.local_model, self.poster = planner, local_model, poster
         # Each planner keeps its own plan and videos, so the two can be compared.
         suffix = "" if planner == "claude" else f"-{planner}"
         self.plan_file, self.out = self.dir / f"plan{suffix}.json", self.dir / f"out{suffix}"
         self.suffix = suffix
+        # A local model costs nothing, so by default it takes part in every step of a local run.
+        self.advisor = planner == "local" if advisor is None else advisor
+        self.status_file = self.dir / f"status{suffix}.json"
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def ask(self, prompt: str, spec: CampaignSpec) -> Dict[str, Any]:
@@ -281,7 +297,7 @@ class Campaign:
                 return self.report("stopped", plan, plan["stop"])
             print(f"[run {attempt + 1}] {' '.join(options(plan))[:160]}", flush=True)
             log_file = self.dir / f"run{self.suffix}-{attempt + 1}.log"
-            code = self.runner(["auto", page, "--cache", str(self.dir / "cache"), "--out", str(self.out)] + options(plan), log_file)
+            code = self.runner(["auto", page, "--cache", str(self.dir / "cache"), "--out", str(self.out)] + options(plan) + self.advising(), log_file)
             if code == 0 and self.videos():
                 return self.report("passed", plan, "")
             tail = log_file.read_text(encoding="utf-8", errors="replace")[-LOG_CHARS:] if log_file.is_file() else ""
@@ -299,6 +315,9 @@ class Campaign:
             except AgentError as exc:
                 return self.report("failed", plan, str(exc))
         return self.report("failed", plan, "no run was made")
+
+    def advising(self) -> List[str]:
+        return ["--advisor", self.local_model, "--status-file", str(self.status_file)] if self.advisor else []
 
     @property
     def who(self) -> str:
@@ -346,19 +365,28 @@ def read_campaign(campaign: str, runs: Path) -> Tuple[Path, str, Dict[str, Any],
 
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(prog="campaign-agent", description="A planner (Claude or a local model) plans, the pipeline runs, and it is asked again only on failure.")
-    p.add_argument("campaign", help="campaign link, or a page you saved while logged in")
+    p.add_argument("campaign", nargs="?", help="campaign link, or a page you saved while logged in")
+    p.add_argument("--status", action="store_true", help="show where the runs are, then stop")
+    p.add_argument("--advisor", dest="advisor", action="store_true", default=None,
+                   help="have the local model take part in each step (on by default with --planner local)")
+    p.add_argument("--no-advisor", dest="advisor", action="store_false")
     p.add_argument("--planner", choices=PLANNERS, default="claude", help="who writes the plan: claude (default) or a local Ollama model")
     p.add_argument("--local-model", default=LOCAL_MODEL, help="Ollama model for --planner local (default %(default)s)")
     p.add_argument("--budget", type=float, default=DEFAULT_BUDGET, help="most Claude usage for this campaign, in dollars (default %(default)s)")
     p.add_argument("--replan", action="store_true", help="ask for a new plan instead of using the saved one")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    if args.status:
+        print(status_text(RUNS))
+        return 0
+    if not args.campaign:
+        p.error("give a campaign link or a saved page, or use --status")
     if args.planner == "claude" and not shutil.which("claude"):
         print("The claude command is not installed. Install Claude Code first.")
         return 2
     try:
         run_dir, page, raw, spec, warnings = read_campaign(args.campaign, RUNS)
-        job = Campaign(run_dir, args.budget, planner=args.planner, local_model=args.local_model)
+        job = Campaign(run_dir, args.budget, planner=args.planner, local_model=args.local_model, advisor=args.advisor)
         result = job.execute(page, spec, raw, warnings, args.replan)
     except (AgentError, subprocess.TimeoutExpired) as exc:
         print(f"\nStopped: {exc}")

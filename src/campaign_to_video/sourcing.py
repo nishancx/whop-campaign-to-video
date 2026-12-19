@@ -633,6 +633,7 @@ def find_footage(
     rules: Optional[Dict[str, Any]] = None,
     work: Optional[stories.Work] = None,
     verifier: Optional[Callable[[Path], Optional[str]]] = None,
+    screen: Optional[Callable[[List[Found]], List[Found]]] = None,
 ) -> List[Dict[str, Any]]:
     """Search, rank and download up to `count` clips into `folder`. Returns a record for each file saved.
 
@@ -665,6 +666,8 @@ def find_footage(
         ranked = [r for r in ranked if stories.title_matches(r.title, work.title)]  # every shot must come from this one title
     if not montage and rules.get("max_scene_seconds"):
         ranked = drop_copies([r for r in ranked if not r.duration or r.duration <= float(rules["max_scene_seconds"])])
+    if screen and ranked:
+        ranked = screen(ranked)  # an advisor may reorder and drop; it cannot add anything the rules removed
     if not ranked:
         raise SourcingError("the search found no usable footage; give a search with --queries or supply clips")
     folder.mkdir(parents=True, exist_ok=True)

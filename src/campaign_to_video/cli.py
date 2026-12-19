@@ -80,6 +80,8 @@ def _parser() -> argparse.ArgumentParser:
     au.add_argument("--cast", default="", help="who is in the clips (from the brief's cast list)")
     au.add_argument("--title", default="", help="your own on-screen title")
     au.add_argument("--titles", help='movies or series to try for a story edit, as "Name|film;Name|TV series", instead of searching for titles')
+    au.add_argument("--advisor", help="Ollama model that screens sources, checks frames and changes the title list during the run")
+    au.add_argument("--status-file", type=Path, help="where the run writes what it is doing now")
     au.add_argument("--montage", choices=("auto", "on", "off"), default="auto",
                     help="story montage for sound edits: several shots in order from one long video, with the song's lyrics. auto uses it for sound edits with no footage in the brief")
     au.add_argument("--shots", type=int, default=None, help="how many shots in a story montage (default: the guidelines)")

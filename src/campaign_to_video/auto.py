@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import cli, download, episodes, extract, guidelines, ingest, lyrics, montage, pick, reach, sourcing, stories, transcribe
+from . import advisor as advising, cli, download, episodes, extract, guidelines, ingest, lyrics, montage, pick, reach, sourcing, stories, transcribe
 from . import plan as planner
 from .llm import build_client
 from .models import CampaignSpec
@@ -201,6 +201,11 @@ def montage_wanted(args: Any, spec: CampaignSpec, archetype: str) -> bool:
     return archetype == "sound_edit" and not spec.footage_links and not args.footage_dir and not args.no_find
 
 
+def make_advisor(args: Any) -> Optional[advising.Advisor]:
+    model = getattr(args, "advisor", None)
+    return advising.Advisor(model, getattr(args, "status_file", None)) if isinstance(model, str) and model else None
+
+
 def _picture_verifier(cache: Path, notes: List[str], rules: Dict[str, Any]) -> Any:
     """A check for sourcing, run on the downloaded file: the picture size, burned-in subtitles and watermarks,
     as the rules ask. None when the rules ask for none of them."""
@@ -260,7 +265,16 @@ def _story_source(
     if not works:
         log.warning("no film or TV titles could be found for this brief")
         return None
-    verifier = _picture_verifier(args.cache, notes, rules.source)
+    helper = make_advisor(args)
+    rule_check = _picture_verifier(args.cache, notes, rules.source)
+
+    def verifier(path: Path) -> Optional[str]:
+        reason = rule_check(path) if rule_check else None
+        if reason or helper is None:
+            return reason
+        ok, problem = helper.judge(path, advising.SOURCE_QUESTION, "check source")
+        return None if ok else f"the local model: {problem}"
+
     max_bytes = min(args.max_mb, sourcing.DEFAULT_MAX_BYTES // (1024 * 1024)) * 1024 * 1024
     per_query = max(args.find_per_query, int(rules.source.get("results_per_search") or 0))
     min_scenes, max_scenes = int(rules.source.get("min_scenes") or 4), int(rules.source.get("max_scenes") or 8)
@@ -278,9 +292,12 @@ def _story_source(
             source_rules["reject_words"] = list(source_rules.get("reject_words") or []) + list(source_rules.get("scene_reject_words") or [])
             extra = {"montage": False, "queries": stories.scene_queries(work), "providers": ["youtube", "studios"]}
             count = max_scenes
+        if helper:
+            helper.status("search", f"{work.title} ({'separate scenes' if scenes else 'compilation'})")
+            extra["screen"] = lambda found: helper.screen(work.title, found)
         try:
             records = sourcing.find_footage(
-                spec, folder, count, llm=llm, used=known_ids(), rules=source_rules, work=work, verifier=verifier,
+                spec, folder, count, llm=llm, used=known_ids(), rules=source_rules, work=work, verifier=verifier if rule_check or helper else None,
                 max_bytes=max_bytes, per_query=per_query, **extra,
             )
         except sourcing.SourcingError as exc:
@@ -294,10 +311,17 @@ def _story_source(
 
     modes = [False, True] if rules.source.get("scenes_fallback") else [False]
     for scenes in modes:  # every title is tried for a compilation before any is built from separate scenes
-        for work in works[:max_titles]:
+        queue, tried = list(works[:max_titles]), []
+        while queue and len(tried) < max_titles:
+            work = queue.pop(0)
+            tried.append(work.title)
             print(f"      trying {work.kind}: {work.title}" + (" (separate scenes)" if scenes else ""), flush=True)
             got = attempt(work, scenes)
             if got is None:
+                if helper and queue:  # change the plan in the middle of the run
+                    left = [(w.title, w.kind) for w in queue]
+                    changed = helper.change_titles(spec.description[:300], tried, left, f"nothing usable for {work.title}")
+                    queue = [stories.Work(t, k) for t, k in changed if t.lower() not in used_titles]
                 continue
             clips, records = got
             if scenes:
@@ -369,6 +393,7 @@ def run_montage(args: Any, spec: CampaignSpec, raw: Dict[str, Any], url: str, ll
     except montage.MontageError as exc:
         log.warning("no montage from %s: %s", clip.path.name, exc)
         pick.save_used(args.cache, spec.campaign_id, pick.load_used(args.cache, spec.campaign_id) | {c.key for c in clips})
+        _review(args, made, spec.description or spec.name)
         return _finish(args, made, started)
     arc = rules.story.get("arc") or []
     # the first shot opens the arc and the last closes it
@@ -394,6 +419,7 @@ def run_montage(args: Any, spec: CampaignSpec, raw: Dict[str, Any], url: str, ll
     pick.save_used(args.cache, spec.campaign_id, used)
     if not (work / "video.mp4").is_file():
         log.warning("no video came from %s (exit code %s)", clip.path.name, code)
+        _review(args, made, spec.description or spec.name)
         return _finish(args, made, started)
     how = [f"a story of {len(picks)} shots in time order, all from one {story['kind']}: {story['work']}"]
     how += [f"  shot {b['shot']}: {b['role']}" for b in story["beats"]]
@@ -407,7 +433,23 @@ def run_montage(args: Any, spec: CampaignSpec, raw: Dict[str, Any], url: str, ll
     )
     how += notes + [f"guideline: {line}" for line in rules.applied]
     made.append(_deliver(work, ready, f"{base_name}-{index}", spec, record, how))
+    _review(args, made, spec.description or spec.name)
     return _finish(args, made, started)
+
+
+def _review(args: Any, made: List[Made], goal: str) -> None:
+    """The advisor looks at every finished video. A rejected one counts as failed, so the planner can fix it."""
+    helper = make_advisor(args)
+    if helper is None:
+        return
+    for item in made:
+        ok, problem = helper.judge(item.video, advising.FINAL_QUESTION.format(goal=goal[:200]), "final check")
+        if not ok:
+            item.qa_passed = False
+            item.failed.append(f"local model: {problem}")
+            with item.checklist.open("a", encoding="utf-8") as handle:
+                handle.write(f"\nTHE LOCAL MODEL REJECTED THIS VIDEO: {problem}\n")
+    helper.status("done", f"{sum(1 for m in made if m.qa_passed)} of {len(made)} video(s) passed")
 
 
 def _finish(args: Any, made: List[Made], started: float) -> int:
@@ -553,4 +595,5 @@ def run_auto(args: Any) -> int:
         made.append(_deliver(work, ready, f"{base_name}-{index}", spec, sourcing.source_for(clip.path.parent, clip.path.name)))
     pick.save_used(args.cache, spec.campaign_id, used)
 
+    _review(args, made, spec.description or spec.name)
     return _finish(args, made, started)

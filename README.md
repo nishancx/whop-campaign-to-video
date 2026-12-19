@@ -108,4 +108,10 @@ Add `--planner local` to use a model in Ollama instead of Claude (`--local-model
 ./campaign-agent page.html --planner local
 ```
 
+With a local run the model also takes part in each step: it screens search results, looks at frames of each source and of the final video, changes the title list when one fails, and writes where it is. It can only reorder and reject, never relax the rules. `--advisor` turns this on for a Claude run too, `--no-advisor` turns it off.
+
+```bash
+./campaign-agent --status
+```
+
 Claude gets no tools: it can only fill known plan fields, so text from a web page cannot make it run anything. It does not write new code; what a brief needs and the tool lacks is listed as "not done". A brief hidden behind a login needs a page you saved.
