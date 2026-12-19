@@ -63,7 +63,27 @@
           "edit",
           "amv",
           "slowed",
-          "reupload"
+          "reupload",
+          "fight",
+          "fights",
+          "fighting",
+          "action",
+          "battle",
+          "battles",
+          "kill",
+          "kills",
+          "killing",
+          "gore",
+          "violent",
+          "horror",
+          "scary",
+          "jumpscare",
+          "jumpscares",
+          "funny",
+          "comedy",
+          "tiktoks",
+          "meme",
+          "memes"
         ],
         "note": "a source is a compilation of many scenes from the title (so the story has an arc), not one scene, and not people reacting to it, talking about it or editing it",
         "require_any_words": [
@@ -75,7 +95,51 @@
           "best of",
           "all scenes"
         ],
-        "min_source_seconds": 240
+        "min_source_seconds": 240,
+        "mood_words": {
+          "grief": [
+            "sad",
+            "saddest",
+            "emotional",
+            "goodbye",
+            "goodbyes",
+            "death",
+            "deaths",
+            "dies",
+            "funeral",
+            "grief",
+            "heartbreaking",
+            "heartbreak",
+            "crying",
+            "cry",
+            "tears",
+            "tearjerker",
+            "loss",
+            "farewell"
+          ],
+          "romance": [
+            "romantic",
+            "romance",
+            "love",
+            "kiss",
+            "couple",
+            "heartbreak",
+            "emotional"
+          ],
+          "motivation": [
+            "training",
+            "motivation",
+            "motivational",
+            "comeback",
+            "inspiring",
+            "montage"
+          ],
+          "holiday": [
+            "christmas",
+            "holiday"
+          ]
+        },
+        "results_per_search": 20
       },
       "story": {
         "shots": 8,

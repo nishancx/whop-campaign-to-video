@@ -203,7 +203,7 @@ def _subtitle_verifier(cache: Path, notes: List[str]) -> Any:
 
 
 def _story_source(
-    args: Any, spec: CampaignSpec, rules: Any, folder: Path, llm: Any, notes: List[str], max_titles: int = 6
+    args: Any, spec: CampaignSpec, rules: Any, folder: Path, llm: Any, notes: List[str], max_titles: int = 10
 ) -> Optional[Tuple[pick.Clip, Dict[str, Any], Dict[str, Any]]]:
     """One movie or TV series, and a long compilation of it. The plan's rules decide what is acceptable.
     Returns (clip, story plan, source record), or None when no title gave a usable source."""
@@ -214,7 +214,7 @@ def _story_source(
     except (OSError, json.JSONDecodeError):
         pass
     print("      choosing one movie or TV series for the story", flush=True)
-    works = stories.discover_works(spec, sourcing.matching_themes(spec), used_titles)
+    works = stories.discover_works(spec, sourcing.matching_themes(spec), used_titles, cache=args.cache)
     if not works:
         log.warning("no film or TV titles could be found for this brief")
         return None
@@ -225,7 +225,7 @@ def _story_source(
         try:
             records = sourcing.find_footage(
                 spec, folder, 1, llm=llm, used=known, montage=True, rules=rules.source, work=work, verifier=verifier,
-                max_bytes=max_bytes, per_query=args.find_per_query,
+                max_bytes=max_bytes, per_query=max(args.find_per_query, int(rules.source.get("results_per_search") or 0)),
             )
         except sourcing.SourcingError as exc:
             log.warning("%s: %s", work.title, exc)

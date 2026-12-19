@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .models import CampaignSpec
+from .sourcing import matching_themes
 
 log = logging.getLogger(__name__)
 
@@ -109,6 +110,10 @@ def resolve(spec: CampaignSpec, archetype: str, story_wanted: bool, guidelines: 
         rules.source["search"] = False
     if spec.no_black_bars:
         rules.layout["trim_black_bars"] = True
+    moods = rules.source.pop("mood_words", {})
+    words = [w for theme in matching_themes(spec) for w in moods.get(theme["name"], [])]
+    if words:
+        rules.source["require_mood_words"] = list(dict.fromkeys(words))
     src, lay, cap = rules.source, rules.layout, rules.captions
     if src.get("english_us_only"):
         rules.applied.append("English-language, American content first; other languages are skipped")
@@ -118,6 +123,8 @@ def resolve(spec: CampaignSpec, archetype: str, story_wanted: bool, guidelines: 
         rules.applied.append(f"source at least {src['min_height']}p (down to {src.get('fallback_min_height', src['min_height'])}p only if nothing better exists)")
     if src.get("no_burned_subtitles"):
         rules.applied.append("no source with subtitles burned into the picture")
+    if src.get("require_mood_words"):
+        rules.applied.append("the source must say it shows the brief's mood (for example sad or goodbye scenes), not fights or action")
     if src.get("single_title"):
         rules.applied.append("all shots from one single movie or TV series, so the video tells one story")
     if rules.story.get("shots"):

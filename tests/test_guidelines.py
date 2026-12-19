@@ -236,6 +236,7 @@ class StoryTitleTests(unittest.TestCase):
             {"title": "Indian television drama", "snippet": "Indian television dramas, also known as series"},
             {"title": "Mothering Sunday", "snippet": "is a 2021 Spanish drama film"},
             {"title": "Cooper Hoffman", "snippet": "is an American actor"},
+            {"title": "Tom Blyth", "snippet": "Tom Blyth (born 1995) is an English actor. He starred in the television series"},
             {"title": "Show (season 2)", "snippet": "the second season of the American television series"},
         ):
             with self.subTest(title=result["title"]):
@@ -252,6 +253,33 @@ class StoryTitleTests(unittest.TestCase):
             self.assertEqual([w.title for w in got], ["Gamma", "Alpha", "Beta"])  # one title each, best known first
             again = stories.discover_works(spec(), themes, used={"alpha"}, fetch=lambda q: pages[q], views=lambda p: 1)
         self.assertNotIn("Alpha", [w.title for w in again])
+
+    def test_titles_are_saved_for_a_day_and_used_ones_are_still_left_out(self):
+        calls = []
+        result = [{"title": "Alpha (film)", "snippet": "an American drama film"}, {"title": "Beta (film)", "snippet": "an American drama film"}]
+
+        def fetch(q):
+            calls.append(q)
+            return result
+
+        themes = [{"name": "grief"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            first = stories.discover_works(spec(), themes, fetch=fetch, views=lambda p: 5, cache=Path(tmp))
+            count = len(calls)
+            again = stories.discover_works(spec(), themes, used={"alpha"}, fetch=fetch, views=lambda p: 5, cache=Path(tmp))
+        self.assertEqual(sorted(w.title for w in first), ["Alpha", "Beta"])
+        self.assertEqual(len(calls), count)  # the second time nothing was asked
+        self.assertEqual([w.title for w in again], ["Beta"])
+
+    def test_a_rate_limit_is_waited_out(self):
+        import urllib.error
+
+        limited = urllib.error.HTTPError("u", 429, "Too Many", {}, None)
+        ok = mock.MagicMock()
+        ok.__enter__.return_value.read.return_value = json.dumps({"query": {"search": [{"title": "A"}]}}).encode()
+        with mock.patch("urllib.request.urlopen", side_effect=[limited, ok]), mock.patch.object(stories.time, "sleep") as sleep:
+            self.assertEqual(stories.fetch_wiki("q", pause=1.0), [{"title": "A"}])
+        sleep.assert_called_once_with(1.0)
 
     def test_discovery_names_no_title_in_the_code(self):
         text = json.dumps(stories.WORK_SEARCHES).lower()
@@ -378,8 +406,21 @@ class SourcingFollowsRulesTests(unittest.TestCase):
         self.assertGreater(sourcing.score(one_scene, min_seconds=90, montage=True), -float("inf"))
         short = self.found("t")
         short.duration = 200.0
-        _, saved = self.run_find([short, self.found("long", "Other scenes compilation")], rules, work=None)
+        _, saved = self.run_find([short, self.found("long", "Other sad scenes compilation")], rules, work=None)
         self.assertEqual(saved, ["long"])  # the rules' 240 s minimum
+
+    def test_a_fight_scene_compilation_is_not_a_source_for_a_grief_story(self):
+        rules = guidelines.resolve(spec(), "sound_edit", True).source
+        self.assertIn("sad", rules["require_mood_words"])
+        self.assertNotIn("mood_words", rules)
+        kw = dict(min_seconds=90, montage=True, reject=rules["reject_words"], require=rules["require_any_words"], mood=rules["require_mood_words"])
+        for title in ("Carrie: Powers & Fight Scenes | Carrie", "Carrie best scenes compilation", "Sad fight scenes compilation"):
+            self.assertEqual(sourcing.score(self.found("x", title), **kw), -float("inf"), title)
+        self.assertGreater(sourcing.score(self.found("y", "Carrie saddest scenes compilation"), **kw), 0)
+
+    def test_the_mood_words_follow_the_briefs_theme(self):
+        plain = guidelines.resolve(spec(name="Show 'Song' Edits", description="Clips of the show."), "sound_edit", True)
+        self.assertNotIn("require_mood_words", plain.source)
 
     def test_the_english_and_real_rules_can_be_switched_off_by_the_guidelines(self):
         spanish, ai = self.found("es", "Rabbit Hole escenas español compilation"), self.found("ai", "Rabbit Hole AI generated scenes compilation")

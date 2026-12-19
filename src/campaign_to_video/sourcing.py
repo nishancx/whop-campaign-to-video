@@ -260,7 +260,7 @@ def _words(text: str) -> List[str]:
     return [w for w in re.findall(r"[a-z0-9']+", text.lower()) if len(w) > 2]
 
 
-def score(c: Found, used: Optional[set] = None, min_seconds: float = MIN_SECONDS, montage: bool = False, english: bool = True, real: bool = True, reject: Optional[List[str]] = None, require: Optional[List[str]] = None) -> float:
+def score(c: Found, used: Optional[set] = None, min_seconds: float = MIN_SECONDS, montage: bool = False, english: bool = True, real: bool = True, reject: Optional[List[str]] = None, require: Optional[List[str]] = None, mood: Optional[List[str]] = None) -> float:
     """Higher is better. Excluded results score minus infinity."""
     if used and c.id in used:
         return -math.inf
@@ -270,6 +270,8 @@ def score(c: Found, used: Optional[set] = None, min_seconds: float = MIN_SECONDS
         return -math.inf  # the rules name words that mark a video as the wrong kind of source (reactions, reviews, edits)
     if require and not any(w in c.title.lower() for w in require):
         return -math.inf  # the rules want a compilation of scenes, and the title does not say it is one
+    if mood and not any(re.search(rf"\b{re.escape(w)}\b", c.title.lower()) for w in mood):
+        return -math.inf  # the rules want a source that shows the brief's mood
     d = c.duration or 0.0
     if d and (d < min_seconds or d > MAX_SECONDS):
         return -math.inf
@@ -307,11 +309,11 @@ def score(c: Found, used: Optional[set] = None, min_seconds: float = MIN_SECONDS
     return s
 
 
-def rank(results: List[Found], used: Optional[set] = None, min_seconds: float = MIN_SECONDS, montage: bool = False, english: bool = True, real: bool = True, reject: Optional[List[str]] = None, require: Optional[List[str]] = None) -> List[Found]:
+def rank(results: List[Found], used: Optional[set] = None, min_seconds: float = MIN_SECONDS, montage: bool = False, english: bool = True, real: bool = True, reject: Optional[List[str]] = None, require: Optional[List[str]] = None, mood: Optional[List[str]] = None) -> List[Found]:
     """Drop repeats and excluded results, score the rest, best first."""
     best: Dict[str, Found] = {}
     for item in results:
-        item.score = score(item, used, min_seconds, montage, english, real, reject, require)
+        item.score = score(item, used, min_seconds, montage, english, real, reject, require, mood)
         if item.score == -math.inf:
             continue
         key = f"{item.provider}:{item.id}"
@@ -644,7 +646,7 @@ def find_footage(
         queries = queries or make_queries(spec)
     log.info("looking for footage: %s", "; ".join(queries))
     pool = (searcher or search_all)(queries, providers, per_query)
-    ranked = rank(pool, used, float(rules.get("min_source_seconds") or MONTAGE_MIN_SECONDS) if montage else max(spec.min_len or 0.0, MIN_SECONDS), montage, english, real, list(rules.get("reject_words") or []), list(rules.get("require_any_words") or []))
+    ranked = rank(pool, used, float(rules.get("min_source_seconds") or MONTAGE_MIN_SECONDS) if montage else max(spec.min_len or 0.0, MIN_SECONDS), montage, english, real, list(rules.get("reject_words") or []), list(rules.get("require_any_words") or []), list(rules.get("require_mood_words") or []))
     if work:
         ranked = [r for r in ranked if stories.title_matches(r.title, work.title)]  # every shot must come from this one title
     if not ranked:

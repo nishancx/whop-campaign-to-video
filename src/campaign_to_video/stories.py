@@ -11,12 +11,13 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import datetime
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -29,6 +30,7 @@ USER_AGENT = "campaign-to-video/0.1 (finds film and TV titles for edits)"
 ENGLISH = re.compile(r"\b(?:American|British|Canadian|Australian|English|Irish|New Zealand)\b", re.I)
 KIND = re.compile(r"\b(film|movie|television series|TV series|miniseries|web series|drama series|sitcom|television drama)\b", re.I)
 SKIP_TITLE = re.compile(r"^(?:list of|lists of|category:|template:)|\b(?:characters|season|episodes?|soundtrack|discography|franchise|universe|awards)\b", re.I)
+PERSON = re.compile(r"\bis an? (?:[\w-]+ ){0,3}(?:actor|actress|singer|director|writer|producer|musician)\b|\(born ", re.I)
 STOP_WORDS = {"the", "a", "an", "of", "and", "in", "on", "to", "for", "with"}
 
 # Search phrases per theme. They describe the kind of story, never a title.
@@ -39,6 +41,10 @@ WORK_SEARCHES: Dict[str, List[str]] = {
         "American coming-of-age drama film grief loss of friend",
         "popular American teen drama television series death of a character",
         "American drama film about a funeral and mourning",
+        "popular American family drama television series tearjerker",
+        "popular American medical drama television series patients and doctors",
+        "popular American supernatural teen drama television series",
+        "American romantic drama film terminal illness tearjerker",
     ],
     "romance": [
         "American romantic drama film heartbreak separation",
@@ -83,15 +89,22 @@ def clean_title(page_title: str) -> str:
     return re.sub(r"\s*\([^)]*\)\s*$", "", page_title).strip()
 
 
-def fetch_wiki(query: str, limit: int = 15) -> List[Dict[str, Any]]:
+def fetch_wiki(query: str, limit: int = 15, pause: float = 3.0) -> List[Dict[str, Any]]:
     params = urllib.parse.urlencode({"action": "query", "list": "search", "srsearch": query, "srlimit": limit, "format": "json"})
     req = urllib.request.Request(f"{WIKI_API}?{params}", headers={"User-Agent": USER_AGENT})
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return json.loads(resp.read().decode("utf-8")).get("query", {}).get("search", [])
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-        log.warning("title search failed for %r: %s", query, exc)
-        return []
+    for attempt in (1, 2, 3):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return json.loads(resp.read().decode("utf-8")).get("query", {}).get("search", [])
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429 or attempt == 3:
+                log.warning("title search failed for %r: %s", query, exc)
+                return []
+            time.sleep(attempt * pause)  # the free service asked us to slow down
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            log.warning("title search failed for %r: %s", query, exc)
+            return []
+    return []
 
 
 PAGEVIEWS = "https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/en.wikipedia/all-access/user/{page}/monthly/{start}/{end}"
@@ -103,19 +116,26 @@ def fetch_popularity(page: str, today: Optional[datetime.date] = None) -> int:
     start = (today - datetime.timedelta(days=75)).strftime("%Y%m01")
     url = PAGEVIEWS.format(page=urllib.parse.quote(page.replace(" ", "_"), safe=""), start=start, end=today.strftime("%Y%m01"))
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return sum(int(i.get("views") or 0) for i in json.loads(resp.read().decode("utf-8")).get("items", []))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
-        log.debug("no page views for %s: %s", page, exc)
-        return 0
+    for attempt in (1, 2, 3):
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return sum(int(i.get("views") or 0) for i in json.loads(resp.read().decode("utf-8")).get("items", []))
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429 or attempt == 3:
+                log.debug("no page views for %s: %s", page, exc)
+                return 0
+            time.sleep(attempt * 2)  # the free service asked us to slow down
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
+            log.debug("no page views for %s: %s", page, exc)
+            return 0
+    return 0
 
 
 def as_work(result: Dict[str, Any]) -> Optional[Work]:
     """A film or TV title from one Wikipedia search result, or None if it is something else."""
     page = str(result.get("title") or "")
     snippet = re.sub(r"<[^>]+>", "", str(result.get("snippet") or ""))
-    if not page or SKIP_TITLE.search(page):
+    if not page or SKIP_TITLE.search(page) or PERSON.search(snippet[:200]):
         return None
     paren = re.search(r"\(([^)]*)\)\s*$", page)
     hint = paren.group(1) if paren else ""
@@ -135,6 +155,26 @@ def theme_key(spec: CampaignSpec, themes: List[Dict[str, Any]]) -> str:
     return "default"
 
 
+CACHE_SECONDS = 24 * 3600
+
+
+def _cached_works(cache: Path, key: str) -> List["Work"]:
+    """Titles found for this theme in the last day, so the free services are not asked again and again."""
+    path = cache / f"works_{key}.json"
+    try:
+        if time.time() - path.stat().st_mtime > CACHE_SECONDS:
+            return []
+        return [Work(**item) for item in json.loads(path.read_text(encoding="utf-8"))]
+    except (OSError, json.JSONDecodeError, TypeError) as exc:
+        log.debug("no saved titles: %s", exc)
+        return []
+
+
+def _save_works(cache: Path, key: str, works: List["Work"]) -> None:
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / f"works_{key}.json").write_text(json.dumps([asdict(w) for w in works], indent=2), encoding="utf-8")
+
+
 def discover_works(
     spec: CampaignSpec,
     themes: List[Dict[str, Any]],
@@ -142,13 +182,18 @@ def discover_works(
     fetch: Optional[Callable[[str], List[Dict[str, Any]]]] = None,
     limit: int = 12,
     views: Optional[Callable[[str], int]] = None,
+    cache: Optional[Path] = None,
 ) -> List[Work]:
     """Candidate films and TV series for the brief's theme, the best known first. Titles in `used` (lower case) are left out."""
     used = used or set()
-    queries = WORK_SEARCHES[theme_key(spec, themes)]
+    key = theme_key(spec, themes)
+    saved = _cached_works(cache, key) if cache else []
+    if saved:
+        return [w for w in saved if w.title.lower() not in used][:limit]
+    queries = WORK_SEARCHES[key]
     columns = [[as_work(r) for r in (fetch or fetch_wiki)(q)] for q in queries]
     works: List[Work] = []
-    seen = set(used)
+    seen = set()
     for rank in range(max((len(c) for c in columns), default=0)):  # take one from each search in turn, so the mix is varied
         for column in columns:
             work = column[rank] if rank < len(column) else None
@@ -156,11 +201,13 @@ def discover_works(
                 seen.add(work.title.lower())
                 works.append(work)
     if works:
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=2) as pool:
             for work, count in zip(works, pool.map(views or fetch_popularity, [w.page for w in works])):
                 work.popularity = count
         works.sort(key=lambda w: -w.popularity)  # a well-known title is likelier to have a good compilation
-    return works[:limit]
+        if cache and any(w.popularity for w in works):
+            _save_works(cache, key, works)
+    return [w for w in works if w.title.lower() not in used][:limit]
 
 
 def _used_file(cache: Path, campaign_id: str) -> Path:
