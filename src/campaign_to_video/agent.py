@@ -29,6 +29,9 @@ from typing import Any, Callable, Dict, List, Optional
 log = logging.getLogger("campaign_to_video.agent")
 
 REPO = Path(__file__).resolve().parents[2]
+# Work folders live outside this project: the sandbox lets a run write anywhere under the project once it may read it,
+# and the project holds programs (the launcher, the Python environments) that you run outside the sandbox.
+RUNS = Path.home() / "campaign-runs"
 
 # Hosts a run may reach. Anything else is refused. Add your own with --allow-host.
 HOSTS = [
@@ -87,8 +90,9 @@ def settings(run_dir: Path, hosts: List[str]) -> Dict[str, Any]:
     home = str(Path.home())
     return {
         "permissions": {
-            "allow": ["Read(./**)", f"Read(/{REPO}/**)", "Edit(./**)", "Glob", "Grep"] + [f"WebFetch(domain:{h})" for h in hosts],
-            "deny": [f"Edit(/{REPO}/src/**)", f"Edit(/{REPO}/guidelines/**)"],
+            # "Bash" is safe to allow only because the sandbox below is required and cannot be left.
+            "allow": ["Bash", "Read(./**)", f"Read(/{REPO}/**)", "Edit(./**)", "Glob", "Grep"] + [f"WebFetch(domain:{h})" for h in hosts],
+            "deny": [f"Edit(/{REPO}/**)"],
         },
         "sandbox": {
             "enabled": True,
@@ -97,8 +101,8 @@ def settings(run_dir: Path, hosts: List[str]) -> Dict[str, Any]:
             "allowUnsandboxedCommands": False,
             "filesystem": {
                 "denyRead": [home],
-                "allowRead": [str(run_dir), str(REPO), f"{home}/.cache/huggingface"],
-                "denyWrite": [str(REPO / "src"), str(REPO / "guidelines"), str(REPO / ".git")],
+                "allowRead": [str(run_dir), str(REPO), f"{home}/.cache/huggingface", f"{home}/Library/Python"],
+                "denyWrite": [str(REPO)],
             },
             "network": {"allowedDomains": hosts},
         },
@@ -159,6 +163,8 @@ def _run_claude(cmd: List[str], cwd: Path, timeout: float) -> str:
 class Run:
     def __init__(self, run_dir: Path, hosts: List[str], budget: float, minutes: float, model: str = "", runner: Runner = _run_claude):
         self.dir, self.budget, self.spent, self.model, self.runner = run_dir.resolve(), budget, 0.0, model, runner
+        if self.dir == REPO or REPO in self.dir.parents:
+            raise AgentError("the work folder must be outside the project folder")
         self.deadline = time.time() + minutes * 60
         self.dir.mkdir(parents=True, exist_ok=True)
         # outside the run folder, so the agent cannot change its own limits
@@ -246,7 +252,7 @@ def prepare(campaign: str, run_dir: Path) -> str:
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(prog="campaign-agent", description="Claude plans, builds and checks videos for any campaign.")
     p.add_argument("campaign", help="campaign link, or a page you saved while logged in")
-    p.add_argument("--run-dir", type=Path, help="work folder (default: runs/<time>)")
+    p.add_argument("--run-dir", type=Path, help="work folder, outside this project (default: ~/campaign-runs/<time>)")
     p.add_argument("--budget", type=float, default=10.0, help="most to spend in one run, in dollars of Claude usage")
     p.add_argument("--minutes", type=float, default=60.0, help="time limit for the whole run")
     p.add_argument("--model", default="", help="Claude model (default: your Claude Code default)")
@@ -256,7 +262,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not shutil.which("claude"):
         print("The claude command is not installed. Install Claude Code first.")
         return 2
-    run_dir = args.run_dir or REPO / "runs" / time.strftime("%Y%m%d-%H%M%S")
+    run_dir = args.run_dir or RUNS / time.strftime("%Y%m%d-%H%M%S")
     try:
         campaign = prepare(args.campaign, run_dir)
         run = Run(run_dir, HOSTS + args.allow_host, args.budget, args.minutes, args.model)

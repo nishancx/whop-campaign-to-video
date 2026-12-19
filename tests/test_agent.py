@@ -52,8 +52,7 @@ class LimitTests(Base):
         self.assertTrue(box["enabled"] and box["failIfUnavailable"])
         self.assertFalse(box["allowUnsandboxedCommands"])
         self.assertIn(str(Path.home()), box["filesystem"]["denyRead"])
-        self.assertIn(str(agent.REPO / "src"), box["filesystem"]["denyWrite"])
-        self.assertIn(str(agent.REPO / ".git"), box["filesystem"]["denyWrite"])
+        self.assertEqual(box["filesystem"]["denyWrite"], [str(agent.REPO)])  # the whole project, including what you run
         self.assertEqual(box["network"]["allowedDomains"], agent.HOSTS)
 
     def test_every_command_ignores_user_settings_and_connectors_and_has_a_cap(self):
@@ -64,6 +63,12 @@ class LimitTests(Base):
         self.assertEqual(cmd[cmd.index("--max-budget-usd") + 1], "3.00")
         self.assertNotIn("--dangerously-skip-permissions", cmd)
         self.assertNotIn("bypassPermissions", cmd)
+
+    def test_a_work_folder_inside_the_project_is_refused(self):
+        for inside in (agent.REPO, agent.REPO / "runs" / "x"):
+            with self.assertRaises(agent.AgentError):
+                agent.Run(inside, agent.HOSTS, 1.0, 1, runner=FakeClaude([]))
+        self.assertNotIn(agent.REPO, agent.RUNS.parents)
 
     def test_the_settings_file_is_outside_the_work_folder(self):
         run = self.run_with(FakeClaude([]))
