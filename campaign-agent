@@ -1,0 +1,4 @@
+#!/bin/sh
+# Claude plans, builds and checks videos for any campaign. See README.md.
+here="$(cd "$(dirname "$0")" && pwd)"
+PYTHONPATH="$here/src" exec python3 -m campaign_to_video.agent "$@"

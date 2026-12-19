@@ -97,3 +97,11 @@ Environment variables for `--llm`:
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## Claude-driven runs (any campaign)
+
+`./campaign-agent <campaign link or saved page>` lets headless Claude Code (your own Claude plan, no API key) plan the job once, gather footage, have a fresh Claude review it midway, build the videos, and check them against the brief with one round of fixes. This project is its toolbox. **Not yet tried on a real campaign.**
+
+First sign in once: run `claude` and use `/login`.
+
+Limits: commands run inside Claude Code's sandbox (no sandbox, no run), writes stay in `runs/<time>/`, only the listed network hosts are reachable (`--allow-host` adds one), your settings and connectors are not loaded, and `--budget` (default $10) and `--minutes` (default 60) cap a run. Claude is told never to post, join, accept terms, sign up, log in, or get around DRM. A campaign that needs a login for its brief still needs a page you saved.
