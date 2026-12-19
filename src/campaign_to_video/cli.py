@@ -30,6 +30,9 @@ def _parser() -> argparse.ArgumentParser:
     mv.add_argument("--guidelines", type=Path, help="house guidelines file (default: guidelines/default.json); the plan step reads it")
     mv.add_argument("--rules", type=Path, help=argparse.SUPPRESS)  # resolved rules from the one-command flow
     mv.add_argument("--story", type=Path, help=argparse.SUPPRESS)  # the story plan (one title, beats) from the one-command flow
+    mv.add_argument("--cast", default="", help="who is in the clip, from the brief's cast list; puts the name first in the title and tags the handle")
+    mv.add_argument("--title", default="", help="your own on-screen title")
+    mv.add_argument("--cta-index", type=int, default=0, help=argparse.SUPPRESS)  # which call to action, rotated per clip
     mv.add_argument("--lyrics", action="store_true", help="the --transcript holds the song's lyrics: show them as captions and use the first line as the hook")
     mv.add_argument("--whisper-model", default=transcribe.DEFAULT_MODEL, help="model name; must be cached locally")
     mv.add_argument("--html", type=Path, help="a campaign page you saved from your browser")
@@ -74,6 +77,8 @@ def _parser() -> argparse.ArgumentParser:
     au.add_argument("--find-per-query", type=int, default=sourcing.DEFAULT_PER_QUERY, help="results taken per search phrase")
     au.add_argument("--max-mb", type=int, default=download.DEFAULT_MAX_BYTES // (1024 * 1024), help="size cap per download")
     au.add_argument("--guidelines", type=Path, help="house guidelines file (default: guidelines/default.json)")
+    au.add_argument("--cast", default="", help="who is in the clips (from the brief's cast list)")
+    au.add_argument("--title", default="", help="your own on-screen title")
     au.add_argument("--montage", choices=("auto", "on", "off"), default="auto",
                     help="story montage for sound edits: several shots in order from one long video, with the song's lyrics. auto uses it for sound edits with no footage in the brief")
     au.add_argument("--shots", type=int, default=None, help="how many shots in a story montage (default: the guidelines)")
@@ -307,6 +312,11 @@ def make_video(args: argparse.Namespace, preloaded: Optional[Tuple[Dict[str, Any
     except (OSError, json.JSONDecodeError, guidelines.GuidelineError) as exc:
         log.error("%s", exc)
         return 4
+    try:
+        planner.apply_brief_extras(video_plan, spec, getattr(args, "cast", ""), getattr(args, "title", ""), getattr(args, "cta_index", 0))
+    except ValueError as exc:
+        log.error("%s", exc)
+        return 4
     layout, canvas = planner.decide_layout(rules, int(info["width"]), int(info["height"]), args.layout)
     video_plan.layout, video_plan.canvas, video_plan.rules = layout, list(canvas), rules.to_dict()
     video_plan.notes += [f"guideline: {line}" for line in rules.applied]
@@ -339,7 +349,7 @@ def make_video(args: argparse.Namespace, preloaded: Optional[Tuple[Dict[str, Any
         decided = build_video(
             args.footage, video_path, video_plan.start, video_plan.end, "" if getattr(args, "lyrics", False) else video_plan.hook_text,
             segments if getattr(args, "lyrics", False) else cut_segments, video_plan.layout, video_plan.overlays, watermark, retention_plan,
-            tuple(video_plan.canvas) if video_plan.canvas else None, int(rules.quality.get("crf", 20)),  # a sound edit gets new audio, so no speech subtitles
+            tuple(video_plan.canvas) if video_plan.canvas else None, int(rules.quality.get("crf", 20)), video_plan.cta,  # a sound edit gets new audio, so no speech subtitles
         )
         video_plan.retention = decided["retention"]
         video_plan.watermark = decided["watermark"]

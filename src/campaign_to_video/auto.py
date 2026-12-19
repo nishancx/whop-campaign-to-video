@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import cli, download, extract, guidelines, ingest, lyrics, montage, pick, reach, sourcing, stories, transcribe
+from . import cli, download, episodes, extract, guidelines, ingest, lyrics, montage, pick, reach, sourcing, stories, transcribe
 from . import plan as planner
 from .llm import build_client
 from .models import CampaignSpec
@@ -169,10 +169,24 @@ def _get_footage(args: Any, spec: CampaignSpec, folder: Path, llm: Any = None) -
             if not cand.supported:
                 log.warning("cannot download automatically (%s): %s", cand.note or cand.kind, cand.url[:100])
         clips = pick.scan_clips(folder)
-    if (args.find or not clips) and not args.no_find and not args.footage_dir:
+    # A clipping campaign that gives its own footage is never filled with other videos from a search.
+    own_show = "clipping" in spec.allowed_formats and bool(spec.footage_links)
+    if (args.find or (not clips and not own_show)) and not args.no_find and not args.footage_dir:
         _search_footage(args, spec, folder, llm)
         clips = pick.scan_clips(folder)
-    return clips
+    return _cut_long_episodes(args, folder, clips)
+
+
+def _cut_long_episodes(args: Any, folder: Path, clips: List[pick.Clip]) -> List[pick.Clip]:
+    """A whole episode is too long to use as a clip: cut its loudest moments and use those."""
+    long_ones = [c for c in clips if getattr(c, "duration", 0.0) > pick.MAX_SECONDS]
+    for clip in long_ones:
+        print(f"      {clip.path.name} is {clip.duration / 60:.0f} minutes: cutting its loudest moments", flush=True)
+        try:
+            episodes.cut_moments(clip.path, folder / "moments", max(args.count * 2, 4))
+        except episodes.EpisodeError as exc:
+            log.warning("%s", exc)
+    return pick.scan_clips(folder) if long_ones else clips
 
 
 def montage_wanted(args: Any, spec: CampaignSpec, archetype: str) -> bool:
@@ -525,7 +539,11 @@ def run_auto(args: Any) -> int:
             build_args += ["--llm"]
             if args.llm_provider:
                 build_args += ["--llm-provider", args.llm_provider]
-        build_args += _passthrough(args)
+        build_args += _passthrough(args) + ["--cta-index", str(index - 1)]
+        if args.cast:
+            build_args += ["--cast", args.cast]
+        if args.title:
+            build_args += ["--title", args.title]
         code = cli.make_video(parser.parse_args(build_args), preloaded=(raw, spec))
         used.add(clip.key)
         if not (work / "video.mp4").is_file():

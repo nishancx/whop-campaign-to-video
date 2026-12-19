@@ -57,6 +57,12 @@ class CampaignSpec:
     provided_footage_only: bool = False  # the brief says footage must come from what it provides
     rejection_rules: List[str] = field(default_factory=list)  # human-review items, not machine-checkable
     manual_requirements: List[str] = field(default_factory=list)  # things only a person can do or confirm
+    aspect: str = ""  # picture shape the brief demands, such as "9:16"; it beats the house guidelines
+    cta_lines: List[str] = field(default_factory=list)  # calls to action the brief gives, to rotate between
+    cta_on_screen: bool = False  # the call to action must also be in the picture
+    title_required: bool = False  # every clip needs an on-screen title
+    cast: Dict[str, str] = field(default_factory=dict)  # cast member name -> handle to tag
+    cast_tag_required: bool = False
     no_black_bars: bool = False  # the brief bans footage with black bars
     watermark_required: bool = False  # a brand logo or watermark must stay visible
     watermark_file: str = ""  # asset name the brief gives, such as cnpl_icon.png
@@ -95,6 +101,7 @@ class VideoPlan:
     start: float = 0.0
     end: float = 0.0
     hook_text: str = ""
+    cta: str = ""  # call to action shown in the picture
     hook_variants: List[str] = field(default_factory=list)
     caption_body: str = ""
     caption: str = ""

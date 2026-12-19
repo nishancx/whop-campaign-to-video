@@ -115,6 +115,9 @@ def resolve(spec: CampaignSpec, archetype: str, story_wanted: bool, guidelines: 
     if words:
         rules.source["require_mood_words"] = list(dict.fromkeys(words))
     src, lay, cap = rules.source, rules.layout, rules.captions
+    if spec.aspect == "9:16":
+        lay["shape"] = "crop"  # the brief beats the house rule; the picture fills the frame, still with no blur
+        rules.applied.append("the brief asks for 9:16, so the picture is cropped to fill it (the brief beats the house rule)")
     if src.get("english_us_only"):
         rules.applied.append("English-language, American content first; other languages are skipped")
     if src.get("real_footage_only"):

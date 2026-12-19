@@ -78,6 +78,13 @@ def run_checks(
         checks.append(Check("original_shape_kept", bool(h) and [int(w), int(h)] == [int(want[0]), int(want[1])], f"{w}x{h}, kept as the plan says"))
     else:
         checks.append(Check("aspect_9_16", bool(h) and abs(w / h - 9 / 16) < 0.01, f"{w}x{h}"))
+    if spec.cta_lines:
+        checks.append(Check("cta_in_caption", any(c.lower() in plan.caption.lower() for c in spec.cta_lines), "one of the brief's calls to action"))
+    if spec.cta_on_screen:
+        checks.append(Check("cta_on_screen", bool(plan.cta) and plan.overlays, plan.cta or "no call to action in the picture"))
+    if spec.cast_tag_required:
+        tagged = [h for h in spec.cast.values() if h.lower() in plan.caption.lower()]
+        checks.append(Check("cast_member_tagged", bool(tagged), tagged[0] if tagged else "name who is in the clip with --cast"))
     rules = plan.rules or {}
     if rules.get("source", {}).get("single_title"):
         story = plan.story or {}

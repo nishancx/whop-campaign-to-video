@@ -117,7 +117,7 @@ def _length_range(text: str) -> Optional[Tuple[float, float]]:
     """A 'min-max seconds' range, ignoring hook timings such as 'first 1-3 seconds'."""
     for match in re.finditer(r"(\d{1,3})\s*[–\-]\s*(\d{1,3})\s*(?:s\b|sec)", text, re.I):
         before = text[max(0, match.start() - 25) : match.start()].lower()
-        if any(word in before for word in ("first", "hook", "intro", "open")):
+        if any(word in before for word in ("first", "hook", "intro", "open", "build", "start", "beginning")):
             continue
         return float(match.group(1)), float(match.group(2))
     return None
@@ -294,6 +294,39 @@ def _real_footage_required(text: str, ai_policy: Optional[str]) -> bool:
     return ai_policy == "banned" or bool(_REAL_FOOTAGE.search(text))
 
 
+_ASPECT = re.compile(r"\b9\s*[:x]\s*16\b")
+_CTA_SCREEN = re.compile(r"\b(?:cta|call to action)\b[^.\n]{0,60}\bon[ -]?screen\b|\bon[ -]?screen\b[^.\n]{0,30}\b(?:cta|call to action)\b", re.I)
+_TITLE_REQUIRED = re.compile(r"\b(?:every|each|all) (?:clip|video|post)s? (?:must |needs? to |has to )?(?:have|include|show)s? (?:an? )?on[ -]?screen title\b", re.I)
+_CAST_REQUIRED = re.compile(r"\btag the correct cast\b|\btag the cast\b", re.I)
+_CTA_HEADING = re.compile(r"^\s*(?:\d+\.\s*)?(?:ctas?|calls? to action)\s*:?\s*$", re.I)
+_CTA_VERB = re.compile(r"^(?:watch|download|stream|episode|get|check|follow|subscribe|visit|tune|link|catch|see)\b", re.I)
+_CAST_LINE = re.compile(r"^\s*(.{2,40}?)\s*[\u2014\u2013-]\s*(@[\w.]{2,40})\s*$")
+
+
+def _cta_lines(text: str) -> List[str]:
+    """The example calls to action listed under a "CTAs" heading."""
+    lines, inside = [], False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if _CTA_HEADING.match(line):
+            inside = True
+        elif inside and re.match(r"^\d+\.\s+\S", line):
+            break  # the next numbered section
+        elif inside and _CTA_VERB.match(line) and len(line) <= 90 and not line.lower().startswith("when "):
+            lines.append(line)
+    return _dedupe(lines)
+
+
+def _cast(text: str) -> Dict[str, str]:
+    """Name and handle pairs, such as "Jane Doe - @janedoe"."""
+    found: Dict[str, str] = {}
+    for line in text.splitlines():
+        match = _CAST_LINE.match(line)
+        if match:
+            found[match.group(1).strip()] = match.group(2)
+    return found if len(found) >= 2 else {}
+
+
 def _footage_key(url: str) -> str:
     """Identify a link by path, keeping only the video id so share parameters do not split it."""
     parsed = urlparse(url)
@@ -372,10 +405,11 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
     formats = _formats(raw.get("content_types") or [])
     links: List[str] = []
     seen_links = set()
+    qr_links = {_footage_key(u.rstrip(".,")) for line in text.splitlines() if re.search(r"\bqr\b", line, re.I) for u in re.findall(r"https?://[^\s)\]\"']+", line)}
     for url in list(raw.get("references") or []) + re.findall(r"https?://[^\s)\]\"']+", text):
         url = url.rstrip(".,")
         key = _footage_key(url)  # same folder with and without share query
-        if any(h in url for h in FOOTAGE_HOSTS) and key not in seen_links:
+        if any(h in url for h in FOOTAGE_HOSTS) and key not in seen_links and key not in qr_links:
             seen_links.add(key)
             links.append(url)
 
@@ -463,6 +497,12 @@ def extract_heuristic(raw: Dict[str, Any]) -> CampaignSpec:
         brief_restricted=bool(raw.get("restricted")),
         provided_footage_only=bool(raw.get("provided_only")),
         real_footage_required=_real_footage_required(text, _ai_policy(text)),
+        aspect="9:16" if _ASPECT.search(text) else "",
+        cta_lines=_cta_lines(text),
+        cta_on_screen=bool(_CTA_SCREEN.search(text)),
+        title_required=bool(_TITLE_REQUIRED.search(text)),
+        cast=_cast(text),
+        cast_tag_required=bool(_CAST_REQUIRED.search(text)),
     )
 
 

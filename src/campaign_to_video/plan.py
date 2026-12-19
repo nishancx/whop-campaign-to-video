@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import re
@@ -130,6 +131,36 @@ def ensure_all(spec: CampaignSpec, body: str) -> str:
         return body
     credit = " - ".join(spec.caption_all) if len(missing) == len(spec.caption_all) else " - ".join(missing)
     return f"{body.rstrip()}\n{credit}".strip()
+
+
+def pick_cast(spec: CampaignSpec, name: str) -> Tuple[str, str]:
+    """(name, handle) for a cast member named on the command line. Any clear part of the name is enough."""
+    if not name:
+        return "", ""
+    wanted = name.strip().lower().lstrip("@")
+    hits = [(n, h) for n, h in spec.cast.items() if wanted in n.lower() or wanted == h.lower().lstrip("@")]
+    if len(hits) != 1:
+        raise ValueError(f"'{name}' matches {len(hits)} cast members; choose one of: {', '.join(spec.cast) or 'the brief lists none'}")
+    return hits[0]
+
+
+def apply_brief_extras(plan: VideoPlan, spec: CampaignSpec, cast: str = "", title: str = "", cta_index: int = 0) -> None:
+    """Add what a brief asks for on top of the usual plan: the call to action, the cast tag and the title."""
+    name, handle = pick_cast(spec, cast)
+    cta = spec.cta_lines[cta_index % len(spec.cta_lines)] if spec.cta_lines else ""
+    if title:
+        plan.hook_text = title
+    elif name and plan.hook_text and not plan.hook_text.lower().startswith(name.lower()):
+        plan.hook_text = f"{name}: {plan.hook_text}"  # the brief wants the creator's name first
+    if spec.cta_on_screen:
+        plan.cta = cta
+    if cta or handle:
+        extra = dataclasses.replace(
+            spec,
+            required_text=spec.required_text + ([cta] if cta else []),
+            tags=spec.tags + ([handle.lstrip("@")] if handle else []),
+        )
+        plan.caption = build_caption(extra, plan.caption_body, plan.extra_hashtags)
 
 
 def build_caption(spec: CampaignSpec, body: str, extras: Optional[List[str]] = None) -> str:

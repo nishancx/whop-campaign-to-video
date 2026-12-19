@@ -221,7 +221,7 @@ def _draw_text(
         y += line_h
 
 
-def render_frame(hook: Optional[str], caption: Optional[CaptionEvent], canvas: Canvas = (WIDTH, HEIGHT)) -> Image.Image:
+def render_frame(hook: Optional[str], caption: Optional[CaptionEvent], canvas: Canvas = (WIDTH, HEIGHT), cta: str = "") -> Image.Image:
     """The hook and caption on a transparent picture. A tall canvas has them high and low; a wide one keeps
     both inside the picture, with the caption near the bottom."""
     w, h = canvas
@@ -234,11 +234,13 @@ def render_frame(hook: Optional[str], caption: Optional[CaptionEvent], canvas: C
         _draw_text(img, hook.split(), None, hook_size, hook_y)
     if caption:
         _draw_text(img, caption.words, caption.active, cap_size, cap_y)
+    if cta:
+        _draw_text(img, cta.split(), None, round(cap_size * 0.6), 1620 if h >= w else round(h * 0.93))
     return img
 
 
 def write_overlay(
-    out_dir: Path, duration: float, hook: str, events: List[CaptionEvent], canvas: Canvas = (WIDTH, HEIGHT)
+    out_dir: Path, duration: float, hook: str, events: List[CaptionEvent], canvas: Canvas = (WIDTH, HEIGHT), cta: str = ""
 ) -> Path:
     """Write PNG frames and an ffconcat list. Returns the list path."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -249,7 +251,7 @@ def write_overlay(
         key = (show_hook, idx)
         if key not in cache:
             name = f"ov_{len(cache):04d}.png"
-            render_frame(hook if show_hook else None, events[idx] if idx is not None else None, canvas).save(out_dir / name)
+            render_frame(hook if show_hook else None, events[idx] if idx is not None else None, canvas, cta).save(out_dir / name)
             cache[key] = name
         last = cache[key]
         lines += [f"file '{last}'", f"duration {b - a:.3f}"]
@@ -439,6 +441,7 @@ def build_video(
     retention: Optional[RetentionPlan] = None,
     canvas: Optional[Canvas] = None,
     crf: Optional[int] = None,
+    cta: str = "",
 ) -> Dict[str, Any]:
     """Render the final MP4 exactly as the plan says. `layout`, `canvas` and `crf` come from the plan; this step
     makes no policy choices. (A layout of "auto" is still understood, for the plan step to resolve.)"""
@@ -469,7 +472,7 @@ def build_video(
         words = words_from_segments(segments, start, end)
         if keeps_rel:
             words = remap_words(words, keeps_rel)
-        work = write_overlay(work, out_len, hook, caption_events(words), out_canvas).parent
+        work = write_overlay(work, out_len, hook, caption_events(words), out_canvas, cta).parent
     else:
         out.parent.mkdir(parents=True, exist_ok=True)
         work = out.parent
